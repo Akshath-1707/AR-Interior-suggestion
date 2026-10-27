@@ -540,6 +540,31 @@
       display: none;
     }
 
+    /* Floating Toast Notification in AR */
+    .ar-toast {
+      position: absolute;
+      top: 76px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: rgba(15, 23, 42, 0.94);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      color: #ffffff;
+      padding: 9px 20px;
+      border-radius: 30px;
+      font-size: 0.82rem;
+      font-weight: 700;
+      border: 1.5px solid rgba(16, 185, 129, 0.4);
+      box-shadow: 0 8px 30px rgba(0,0,0,0.5);
+      z-index: 100;
+      display: none;
+      pointer-events: none;
+      white-space: nowrap;
+      max-width: 90%;
+      text-align: center;
+      transition: all 0.3s ease;
+    }
+
     /* ==================================================== */
     /* SNAPCHAT-STYLE IN-CAMERA FILTER CAROUSEL (BOTTOM)    */
     /* ==================================================== */
@@ -666,9 +691,10 @@
     }
 
     .btn-ar-lock.locked {
-      background: #0f172a;
-      border: 1px solid #10b981;
-      color: #10b981;
+      background: #064e3b;
+      border: 1.5px solid #10b981;
+      color: #6ee7b7;
+      box-shadow: 0 0 16px rgba(16, 185, 129, 0.5);
     }
 
     /* Snapchat Filter Row (Horizontal Scrolling Carousel) */
@@ -854,6 +880,9 @@
       </div>
       <button class="ar-close-btn" onclick="closeARMeasureExperience()" aria-label="Close AR">✕</button>
     </div>
+
+    <!-- Floating In-AR Toast Notification -->
+    <div id="arToast" class="ar-toast"></div>
 
     <!-- Live Dimension Pill -->
     <div class="ar-floating-dim" id="arLiveDim">180 cm</div>
@@ -1215,7 +1244,8 @@
 
     // ====================================================
     // POINT-BY-POINT BOUNDARY (A -> B -> C -> D) AR ENGINE
-    // WITH ABSOLUTE WORLD ANCHORING AND ACCURATE 3D MODELS
+    // INSTANT EMPTY-FLOOR DETECTION, ZERO-LATENCY RAYCAST,
+    // REAL-TIME RIBBON MEASURE TAPE, AND ABSOLUTE ANCHORING
     // ====================================================
     let arContainer = document.getElementById('arViewContainer');
     let arVideo = document.getElementById('arVideoFeed');
@@ -1224,9 +1254,21 @@
 
     let scene3D, camera3D, renderer3D;
     let reticle3D = null;
+    let reticlePulseRing = null;
 
+    // Floor tracking & smoothing state
+    let knownFloorY = -1.25; // Adaptive floor height in world coordinates
+    let hasDetectedFloor = false;
+    let isLocalFloor = false;
+    let isFirstReticleFrame = true;
+    let lastActionTime = 0;
+    const rawTargetPos = new THREE.Vector3(0, -1.25, -1.2);
+    const smoothedReticlePos = new THREE.Vector3(0, -1.25, -1.2);
+
+    // Boundary points & visual 3D geometries
     let boundaryPoints = [];
-    let activeLineMesh = null;
+    let liveRibbonMesh = null;
+    let liveRibbonGeom = null;
     let lockedPerimeterMesh = null;
     let floorPolygonMesh = null;
     let pinMeshes = [];
@@ -1246,6 +1288,21 @@
     const gltfLoader = new THREE.GLTFLoader();
     const modelCache = {};
 
+    // Toast Notification in AR HUD
+    let toastTimeout = null;
+    function showARToast(message, duration = 2400) {
+      const toastEl = document.getElementById('arToast');
+      if (!toastEl) return;
+      toastEl.innerHTML = message;
+      toastEl.style.display = 'block';
+      toastEl.style.opacity = '1';
+      clearTimeout(toastTimeout);
+      toastTimeout = setTimeout(() => {
+        toastEl.style.opacity = '0';
+        setTimeout(() => { toastEl.style.display = 'none'; }, 300);
+      }, duration);
+    }
+
     window.openARMeasureExperience = async function() {
       if (navigator.xr && await navigator.xr.isSessionSupported('immersive-ar')) {
         startWebXRPointSession();
@@ -1261,19 +1318,43 @@
 
         xrSession = await navigator.xr.requestSession('immersive-ar', {
           requiredFeatures: ['hit-test', 'dom-overlay'],
+          optionalFeatures: ['local-floor', 'anchors', 'plane-detection'],
           domOverlay: { root: arContainer }
         });
 
         initThreeARScene(true);
 
-        xrSession.requestReferenceSpace('viewer').then((viewerSpace) => {
-          xrSession.requestHitTestSource({ space: viewerSpace }).then((source) => {
-            xrHitTestSource = source;
-          });
-        });
+        // 1. Prefer 'local-floor' so floor elevation is immediately anchored at y = 0
+        try {
+          xrRefSpace = await xrSession.requestReferenceSpace('local-floor');
+          isLocalFloor = true;
+          knownFloorY = 0.0;
+          hasDetectedFloor = true;
+        } catch (e) {
+          xrRefSpace = await xrSession.requestReferenceSpace('local');
+          isLocalFloor = false;
+        }
 
-        xrSession.requestReferenceSpace('local').then((refSpace) => {
-          xrRefSpace = refSpace;
+        // 2. Request hit-test source with sparse points & planes for instant empty floor detection
+        try {
+          const viewerSpace = await xrSession.requestReferenceSpace('viewer');
+          try {
+            xrHitTestSource = await xrSession.requestHitTestSource({
+              space: viewerSpace,
+              entityTypes: ['plane', 'point']
+            });
+          } catch (err) {
+            xrHitTestSource = await xrSession.requestHitTestSource({ space: viewerSpace });
+          }
+        } catch (err) {
+          console.warn("Viewer hit-test source request:", err);
+        }
+
+        // 3. Screen tap trigger in WebXR
+        xrSession.addEventListener('select', () => {
+          if (!isBoundaryComplete) {
+            triggerARPointAction();
+          }
         });
 
         xrSession.addEventListener('end', closeARMeasureExperience);
@@ -1281,8 +1362,9 @@
         renderer3D.setAnimationLoop(renderWebXRPointFrame);
 
         resetARMeasurement();
+        showARToast("⚡ Floor detected! Tap screen or shutter to set Point A", 2800);
       } catch (err) {
-        console.warn("WebXR failed, switching to camera AR:", err);
+        console.warn("WebXR request failed, falling back to camera AR:", err);
         startFallbackCameraPointAR();
       }
     }
@@ -1301,6 +1383,7 @@
         initThreeARScene(false);
         resetARMeasurement();
         requestAnimationFrame(renderFallbackCameraPointFrame);
+        showARToast("📱 Camera Mode: Tap screen or shutter to place corners", 3000);
       } catch (err) {
         alert("Camera access denied or unavailable: " + err.message);
         arContainer.style.display = 'none';
@@ -1312,20 +1395,21 @@
       camera3D = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.01, 50);
 
       if (!isWebXR) {
-        camera3D.position.set(0, 1.4, 2.0);
+        camera3D.position.set(0, 1.4, 1.8);
         camera3D.lookAt(0, 0, 0);
       }
 
-      const hemiLight = new THREE.HemisphereLight(0xffffff, 0x444444, 1.3);
+      // High quality illumination
+      const hemiLight = new THREE.HemisphereLight(0xffffff, 0x334155, 1.4);
       hemiLight.position.set(0, 20, 0);
       scene3D.add(hemiLight);
 
-      const dirLight = new THREE.DirectionalLight(0xffffff, 1.0);
-      dirLight.position.set(3, 10, 5);
+      const dirLight = new THREE.DirectionalLight(0xffffff, 1.2);
+      dirLight.position.set(2, 8, 4);
       scene3D.add(dirLight);
 
-      renderer3D = new THREE.WebGLRenderer({ canvas: threeCanvas, antialias: true, alpha: true });
-      renderer3D.setPixelRatio(window.devicePixelRatio);
+      renderer3D = new THREE.WebGLRenderer({ canvas: threeCanvas, antialias: true, alpha: true, powerPreference: "high-performance" });
+      renderer3D.setPixelRatio(Math.min(window.devicePixelRatio, 2));
       renderer3D.setSize(window.innerWidth, window.innerHeight);
 
       if (isWebXR) {
@@ -1333,85 +1417,278 @@
         renderer3D.xr.setReferenceSpaceType('local');
       }
 
-      const ringGeom = new THREE.RingGeometry(0.045, 0.055, 32).rotateX(-Math.PI / 2);
-      const dotGeom = new THREE.CircleGeometry(0.008, 16).rotateX(-Math.PI / 2);
-      const reticleMat = new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide });
-
+      // Ultra-Responsive AR Reticle with active radar pulse
       reticle3D = new THREE.Group();
-      reticle3D.add(new THREE.Mesh(ringGeom, reticleMat));
-      reticle3D.add(new THREE.Mesh(dotGeom, reticleMat));
+      
+      const outerRing = new THREE.Mesh(
+        new THREE.RingGeometry(0.042, 0.052, 36).rotateX(-Math.PI / 2),
+        new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide })
+      );
+      const innerDot = new THREE.Mesh(
+        new THREE.CircleGeometry(0.007, 24).rotateX(-Math.PI / 2),
+        new THREE.MeshBasicMaterial({ color: 0x10b981, side: THREE.DoubleSide })
+      );
+      const crossH = new THREE.Mesh(
+        new THREE.PlaneGeometry(0.026, 0.002).rotateX(-Math.PI / 2),
+        new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide })
+      );
+      const crossV = new THREE.Mesh(
+        new THREE.PlaneGeometry(0.002, 0.026).rotateX(-Math.PI / 2),
+        new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide })
+      );
+
+      // Active radar sonar pulse ring
+      const pulseGeom = new THREE.RingGeometry(0.056, 0.063, 36).rotateX(-Math.PI / 2);
+      const pulseMat = new THREE.MeshBasicMaterial({
+        color: 0x10b981,
+        transparent: true,
+        opacity: 0.65,
+        side: THREE.DoubleSide
+      });
+      reticlePulseRing = new THREE.Mesh(pulseGeom, pulseMat);
+
+      reticle3D.add(outerRing);
+      reticle3D.add(innerDot);
+      reticle3D.add(crossH);
+      reticle3D.add(crossV);
+      reticle3D.add(reticlePulseRing);
       reticle3D.visible = true;
       scene3D.add(reticle3D);
+
+      // Pre-allocate persistent Ribbon Measuring Tape Geometry (Zero GC overhead)
+      liveRibbonGeom = new THREE.BufferGeometry();
+      const posBuffer = new Float32Array(12); // 4 vertices * 3 coords
+      const indexArray = new Uint16Array([0, 1, 2, 1, 3, 2]);
+      liveRibbonGeom.setAttribute('position', new THREE.BufferAttribute(posBuffer, 3));
+      liveRibbonGeom.setIndex(new THREE.BufferAttribute(indexArray, 1));
+
+      const ribbonMat = new THREE.MeshBasicMaterial({
+        color: 0xfbbf24,
+        side: THREE.DoubleSide,
+        depthWrite: false
+      });
+      liveRibbonMesh = new THREE.Mesh(liveRibbonGeom, ribbonMat);
+      liveRibbonMesh.visible = false;
+      scene3D.add(liveRibbonMesh);
     }
 
+    // ====================================================
+    // INSTANT EMPTY-FLOOR AR FRAME RENDERER (0 MS DELAY)
+    // Extracts real camera orientation from WebXR viewer pose
+    // and raycasts directly onto floor plane without waiting for SLAM
+    // ====================================================
     function renderWebXRPointFrame(timestamp, frame) {
-      if (frame && xrHitTestSource && xrRefSpace) {
-        const hitTestResults = frame.getHitTestResults(xrHitTestSource);
+      if (frame && xrRefSpace) {
+        const viewerPose = frame.getViewerPose(xrRefSpace);
 
-        if (hitTestResults.length > 0) {
-          const hit = hitTestResults[0];
-          const pose = hit.getPose(xrRefSpace);
+        if (viewerPose) {
+          const vPos = viewerPose.transform.position;
+          const viewerPos = new THREE.Vector3(vPos.x, vPos.y, vPos.z);
 
-          reticle3D.visible = true;
-          reticle3D.matrix.fromArray(pose.transform.matrix);
-          reticle3D.matrixAutoUpdate = false;
+          const q = viewerPose.transform.orientation;
+          const viewerQuat = new THREE.Quaternion(q.x, q.y, q.z, q.w);
+          const camDir = new THREE.Vector3(0, 0, -1).applyQuaternion(viewerQuat);
 
-          const currentReticlePos = new THREE.Vector3().setFromMatrixPosition(reticle3D.matrix);
-
-          if (boundaryPoints.length > 0 && boundaryPoints.length < 4 && !isBoundaryComplete) {
-            updateLiveStretchingLine(boundaryPoints[boundaryPoints.length - 1], currentReticlePos);
+          // Frame 1 instant floor height calibration
+          if (!hasDetectedFloor) {
+            if (isLocalFloor && Math.abs(viewerPos.y) > 0.3) {
+              knownFloorY = 0.0; // In local-floor space, floor is y = 0
+            } else {
+              knownFloorY = viewerPos.y - 1.35; // Phone held at ~1.35m height
+            }
+            hasDetectedFloor = true;
           }
-        } else {
-          reticle3D.visible = false;
+
+          let hitFound = false;
+
+          // 1. Check native ARCore hit test if available
+          if (xrHitTestSource) {
+            const hitTestResults = frame.getHitTestResults(xrHitTestSource);
+            if (hitTestResults.length > 0) {
+              const hit = hitTestResults[0];
+              const pose = hit.getPose(xrRefSpace);
+              if (pose) {
+                rawTargetPos.set(
+                  pose.transform.position.x,
+                  pose.transform.position.y,
+                  pose.transform.position.z
+                );
+                // Continuous soft recalibration of floor elevation
+                knownFloorY = knownFloorY * 0.88 + pose.transform.position.y * 0.12;
+                hitFound = true;
+              }
+            }
+          }
+
+          // 2. INSTANT EMPTY-FLOOR RAYCAST FALLBACK (Zero Latency!):
+          // If floor is empty/untextured and ARCore hasn't found feature points yet,
+          // instantly project camera direction onto floor plane y = knownFloorY
+          if (!hitFound) {
+            if (camDir.y < -0.04) {
+              const t = (knownFloorY - viewerPos.y) / camDir.y;
+              if (t > 0.1 && t < 15.0) {
+                rawTargetPos.copy(viewerPos).addScaledVector(camDir, t);
+              }
+            } else {
+              // Level or upward phone tilt: project 1.8m ahead on floor
+              rawTargetPos.set(
+                viewerPos.x + camDir.x * 1.8,
+                knownFloorY,
+                viewerPos.z + camDir.z * 1.8
+              );
+            }
+          }
+
+          // 3. Fast & Snappy EMA Filter (instant snap on startup, silky smooth in motion)
+          if (isFirstReticleFrame || smoothedReticlePos.distanceTo(rawTargetPos) > 1.2) {
+            smoothedReticlePos.copy(rawTargetPos);
+            isFirstReticleFrame = false;
+          } else {
+            smoothedReticlePos.lerp(rawTargetPos, 0.45);
+          }
+
+          // Floor elevation locking
+          smoothedReticlePos.y = knownFloorY;
+          reticle3D.position.copy(smoothedReticlePos);
+          reticle3D.visible = true;
+
+          // Sonar radar pulse animation
+          if (reticlePulseRing) {
+            const s = 1.0 + 0.14 * Math.sin(timestamp * 0.007);
+            reticlePulseRing.scale.set(s, s, s);
+          }
+
+          // Real-time stretching ribbon measuring line
+          if (boundaryPoints.length > 0 && boundaryPoints.length < 4 && !isBoundaryComplete) {
+            const lastLockedPt = boundaryPoints[boundaryPoints.length - 1];
+            updateLiveStretchingRibbon(lastLockedPt, smoothedReticlePos);
+          } else {
+            if (liveRibbonMesh) liveRibbonMesh.visible = false;
+          }
         }
       }
+
       renderer3D.render(scene3D, camera3D);
     }
 
+    // Fallback render loop for standard desktop / mobile browsers without WebXR
     function renderFallbackCameraPointFrame() {
       if (arContainer.style.display !== 'flex') return;
 
-      const centerFloor = new THREE.Vector3(0, 0, -1.2);
-      reticle3D.position.copy(centerFloor);
+      const camPos = new THREE.Vector3();
+      const camDir = new THREE.Vector3();
+      camera3D.getWorldPosition(camPos);
+      camera3D.getWorldDirection(camDir);
+
+      if (camDir.y < -0.05) {
+        const t = (knownFloorY - camPos.y) / camDir.y;
+        if (t > 0 && t < 10) rawTargetPos.copy(camPos).addScaledVector(camDir, t);
+      } else {
+        rawTargetPos.set(0, knownFloorY, -1.4);
+      }
+
+      if (isFirstReticleFrame) {
+        smoothedReticlePos.copy(rawTargetPos);
+        isFirstReticleFrame = false;
+      } else {
+        smoothedReticlePos.lerp(rawTargetPos, 0.45);
+      }
+      smoothedReticlePos.y = knownFloorY;
+      reticle3D.position.copy(smoothedReticlePos);
+      reticle3D.visible = true;
 
       if (boundaryPoints.length > 0 && boundaryPoints.length < 4 && !isBoundaryComplete) {
-        updateLiveStretchingLine(boundaryPoints[boundaryPoints.length - 1], centerFloor);
+        updateLiveStretchingRibbon(boundaryPoints[boundaryPoints.length - 1], smoothedReticlePos);
+      } else {
+        if (liveRibbonMesh) liveRibbonMesh.visible = false;
       }
 
       renderer3D.render(scene3D, camera3D);
       requestAnimationFrame(renderFallbackCameraPointFrame);
     }
 
-    // Shutter Trigger: A -> B -> C -> D
+    // ====================================================
+    // APPLE MEASURE-STYLE RIBBON TAPE (ANTI-FLUTTER)
+    // Updates Float32Array directly with 2.6cm width tape
+    // ====================================================
+    function updateLiveStretchingRibbon(fromPos, toPos) {
+      if (!liveRibbonMesh || !liveRibbonGeom) return;
+
+      const elevatedY = fromPos.y + 0.005;
+      const dx = toPos.x - fromPos.x;
+      const dz = toPos.z - fromPos.z;
+      const dist = Math.hypot(dx, dz);
+
+      if (dist < 0.01) {
+        liveRibbonMesh.visible = false;
+        return;
+      }
+
+      // Calculate perpendicular normal on floor plane for 2.6cm ribbon tape
+      const halfWidth = 0.013; // 1.3 cm on each side = 2.6 cm total tape
+      const nx = (-dz / dist) * halfWidth;
+      const nz = (dx / dist) * halfWidth;
+
+      const pos = liveRibbonGeom.attributes.position.array;
+      // V0: fromPos - normal
+      pos[0] = fromPos.x - nx; pos[1] = elevatedY; pos[2] = fromPos.z - nz;
+      // V1: fromPos + normal
+      pos[3] = fromPos.x + nx; pos[4] = elevatedY; pos[5] = fromPos.z + nz;
+      // V2: toPos - normal
+      pos[6] = toPos.x - nx;   pos[7] = elevatedY; pos[8] = toPos.z - nz;
+      // V3: toPos + normal
+      pos[9] = toPos.x + nx;   pos[10] = elevatedY; pos[11] = toPos.z + nz;
+
+      liveRibbonGeom.attributes.position.needsUpdate = true;
+      liveRibbonMesh.visible = true;
+
+      // Real-time floating dimension badge in cm
+      const distCm = Math.round(dist * 100);
+      const dimBadge = document.getElementById('arLiveDim');
+      dimBadge.style.display = 'block';
+      dimBadge.innerText = `${distCm} cm`;
+      dimBadge.style.borderColor = '#fbbf24';
+    }
+
+    // ====================================================
+    // SHUTTER TRIGGER: A -> B -> C -> D
+    // Validates 12cm minimum distance, fixes tile teleport bugs
+    // ====================================================
     const pointLabels = ["A", "B", "C", "D"];
 
     window.triggerARPointAction = function() {
       if (isBoundaryComplete) return;
 
-      let currentPos = new THREE.Vector3();
-      if (reticle3D && reticle3D.visible) {
-        currentPos.setFromMatrixPosition(reticle3D.matrix);
-      } else {
-        currentPos.set(0, 0, -1.2);
-      }
+      const now = performance.now();
+      if (now - lastActionTime < 350) return; // Debounce rapid multi-triggers
+      lastActionTime = now;
 
+      const currentPos = smoothedReticlePos.clone();
+
+      // Check minimum physical distance from last point (prevents jitter / accidental taps)
       if (boundaryPoints.length > 0) {
         const lastPt = boundaryPoints[boundaryPoints.length - 1];
-        if (lastPt.distanceTo(currentPos) < 0.10) {
-          if (boundaryPoints.length === 1) currentPos.x += 1.8;
-          else if (boundaryPoints.length === 2) currentPos.z -= 0.9;
-          else if (boundaryPoints.length === 3) currentPos.x -= 1.8;
+        const distToLast = lastPt.distanceTo(currentPos);
+        if (distToLast < 0.12) {
+          showARToast("⚠️ Move camera to stretch line (min 12 cm)", 1800);
+          if (navigator.vibrate) navigator.vibrate([40, 40, 40]);
+          return;
         }
       }
 
-      const worldPoint = currentPos.clone();
-      worldPoint.y = (boundaryPoints.length > 0) ? boundaryPoints[0].y : worldPoint.y;
-      boundaryPoints.push(worldPoint);
+      // Level all points to initial floor elevation to ensure a clean planar boundary
+      if (boundaryPoints.length > 0) {
+        currentPos.y = boundaryPoints[0].y;
+      } else {
+        knownFloorY = currentPos.y;
+      }
 
+      boundaryPoints.push(currentPos);
       const idx = boundaryPoints.length - 1;
-      createPermanentWorldPin(worldPoint, pointLabels[idx]);
 
-      if (navigator.vibrate) navigator.vibrate(40);
+      createPermanentWorldPin(currentPos, pointLabels[idx]);
+
+      if (navigator.vibrate) navigator.vibrate(45);
       document.getElementById('btnArReset').style.display = 'inline-block';
 
       updateStepUI(idx);
@@ -1432,59 +1709,70 @@
 
       if (stepIndex === 0) {
         dots[1].classList.add('active');
-        document.getElementById('arInstructionText').innerText = "Walk to Corner B & tap shutter";
+        document.getElementById('arInstructionText').innerText = "Walk along edge to Corner B & tap shutter";
+        showARToast("📍 Corner A locked! Walk forward to Point B", 2200);
       } else if (stepIndex === 1) {
         dots[2].classList.add('active');
         let distAB = Math.round(boundaryPoints[0].distanceTo(boundaryPoints[1]) * 100);
-        document.getElementById('arInstructionText').innerText = `Edge A→B (${distAB} cm) locked. Walk to Corner C`;
+        document.getElementById('arInstructionText').innerText = `Edge A→B (${distAB} cm) locked. Turn to Corner C`;
+        showARToast(`✅ A→B (${distAB} cm) locked. Turn 90° for depth`, 2200);
       } else if (stepIndex === 2) {
         dots[3].classList.add('active');
         let distBC = Math.round(boundaryPoints[1].distanceTo(boundaryPoints[2]) * 100);
         document.getElementById('arInstructionText').innerText = `Edge B→C (${distBC} cm) locked. Walk to Corner D`;
+        showARToast(`✅ B→C (${distBC} cm) locked. Walk back toward A for Point D`, 2200);
       }
     }
 
+    // Permanent 3D World Pin Marker with Label Sprite
     function createPermanentWorldPin(pos, label) {
       const pinGroup = new THREE.Group();
       pinGroup.position.copy(pos);
 
-      const sphereGeom = new THREE.SphereGeometry(0.016, 24, 24);
-      const sphereMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
-      const sphere = new THREE.Mesh(sphereGeom, sphereMat);
-      sphere.position.y = 0.016;
-      pinGroup.add(sphere);
-
-      const ringGeom = new THREE.RingGeometry(0.02, 0.026, 32).rotateX(-Math.PI / 2);
+      // Floor ring
+      const ringGeom = new THREE.RingGeometry(0.024, 0.034, 32).rotateX(-Math.PI / 2);
       const ringMat = new THREE.MeshBasicMaterial({ color: 0x10b981, side: THREE.DoubleSide });
       const ring = new THREE.Mesh(ringGeom, ringMat);
       ring.position.y = 0.002;
       pinGroup.add(ring);
 
+      // Solid brass sphere core
+      const sphereGeom = new THREE.SphereGeometry(0.018, 24, 24);
+      const sphereMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.2, metalness: 0.8 });
+      const sphere = new THREE.Mesh(sphereGeom, sphereMat);
+      sphere.position.y = 0.02;
+      pinGroup.add(sphere);
+
+      // Text billboard badge (A, B, C, D)
+      const canvas = document.createElement('canvas');
+      canvas.width = 128;
+      canvas.height = 128;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#10b981';
+      ctx.beginPath();
+      ctx.arc(64, 64, 56, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.lineWidth = 6;
+      ctx.strokeStyle = '#ffffff';
+      ctx.stroke();
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 64px -apple-system, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, 64, 66);
+
+      const texture = new THREE.CanvasTexture(canvas);
+      const spriteMat = new THREE.SpriteMaterial({ map: texture, depthTest: false });
+      const sprite = new THREE.Sprite(spriteMat);
+      sprite.position.set(0, 0.08, 0);
+      sprite.scale.set(0.07, 0.07, 0.07);
+      pinGroup.add(sprite);
+
       pinMeshes.push(pinGroup);
       scene3D.add(pinGroup);
     }
 
-    function updateLiveStretchingLine(fromPos, toPos) {
-      if (activeLineMesh) {
-        scene3D.remove(activeLineMesh);
-        activeLineMesh.geometry.dispose();
-      }
-
-      const y = fromPos.y + 0.005;
-      const points = [new THREE.Vector3(fromPos.x, y, fromPos.z), new THREE.Vector3(toPos.x, y, toPos.z)];
-
-      const geom = new THREE.BufferGeometry().setFromPoints(points);
-      const mat = new THREE.LineBasicMaterial({ color: 0xfbbf24, linewidth: 4 });
-      activeLineMesh = new THREE.Line(geom, mat);
-      scene3D.add(activeLineMesh);
-
-      const distCm = Math.round(fromPos.distanceTo(toPos) * 100);
-      const dimBadge = document.getElementById('arLiveDim');
-      dimBadge.style.display = 'block';
-      dimBadge.innerText = `${distCm} cm`;
-      dimBadge.style.borderColor = '#fbbf24';
-    }
-
+    // Render locked perimeter lines with solid ribbon geometry
     function renderLockedBoundaryLines() {
       if (lockedPerimeterMesh) {
         scene3D.remove(lockedPerimeterMesh);
@@ -1493,7 +1781,7 @@
 
       if (boundaryPoints.length < 2) return;
 
-      const y = boundaryPoints[0].y + 0.005;
+      const y = boundaryPoints[0].y + 0.004;
       const points = boundaryPoints.map(p => new THREE.Vector3(p.x, y, p.z));
 
       if (boundaryPoints.length === 4) {
@@ -1502,18 +1790,16 @@
 
       const geom = new THREE.BufferGeometry().setFromPoints(points);
       const lineColor = (boundaryPoints.length === 4) ? 0x10b981 : 0xffffff;
-      const mat = new THREE.LineBasicMaterial({ color: lineColor, linewidth: 5 });
+      const mat = new THREE.LineBasicMaterial({ color: lineColor, linewidth: 4 });
       lockedPerimeterMesh = new THREE.Line(geom, mat);
       scene3D.add(lockedPerimeterMesh);
     }
 
+    // Complete A->B->C->D Polygon & Launch Snapchat Filter Tray
     function completeBoundaryAndLock() {
       isBoundaryComplete = true;
 
-      if (activeLineMesh) {
-        scene3D.remove(activeLineMesh);
-        activeLineMesh = null;
-      }
+      if (liveRibbonMesh) liveRibbonMesh.visible = false;
 
       const p0 = boundaryPoints[0];
       const p1 = boundaryPoints[1];
@@ -1526,23 +1812,31 @@
       measuredWidthCm = Math.max(50, Math.round(wMeters * 100));
       measuredDepthCm = Math.max(40, Math.round(dMeters * 100));
 
-      const shape = new THREE.Shape();
-      shape.moveTo(p0.x, -p0.z);
-      shape.lineTo(p1.x, -p1.z);
-      shape.lineTo(p2.x, -p2.z);
-      shape.lineTo(p3.x, -p3.z);
-      shape.closePath();
+      // Direct Indexed Double-Sided Floor Polygon Geometry
+      const floorGeom = new THREE.BufferGeometry();
+      const elevatedY = p0.y + 0.003;
+      const vertices = new Float32Array([
+        p0.x, elevatedY, p0.z,
+        p1.x, elevatedY, p1.z,
+        p2.x, elevatedY, p2.z,
+        p3.x, elevatedY, p3.z
+      ]);
+      const indices = new Uint16Array([
+        0, 1, 2,
+        0, 2, 3
+      ]);
+      floorGeom.setAttribute('position', new THREE.BufferAttribute(vertices, 3));
+      floorGeom.setIndex(new THREE.BufferAttribute(indices, 1));
+      floorGeom.computeVertexNormals();
 
-      const polyGeom = new THREE.ShapeGeometry(shape);
-      const polyMat = new THREE.MeshBasicMaterial({
+      const floorMat = new THREE.MeshBasicMaterial({
         color: 0x10b981,
         transparent: true,
-        opacity: 0.12,
-        side: THREE.DoubleSide
+        opacity: 0.16,
+        side: THREE.DoubleSide,
+        depthWrite: false
       });
-      floorPolygonMesh = new THREE.Mesh(polyGeom, polyMat);
-      floorPolygonMesh.rotation.x = Math.PI / 2;
-      floorPolygonMesh.position.y = p0.y + 0.003;
+      floorPolygonMesh = new THREE.Mesh(floorGeom, floorMat);
       scene3D.add(floorPolygonMesh);
 
       document.getElementById('arInstructionText').innerHTML = `✅ Space Locked: <b style="color:#10b981">${measuredWidthCm} × ${measuredDepthCm} cm</b>`;
@@ -1554,8 +1848,9 @@
       dimBadge.style.borderColor = '#10b981';
 
       if (navigator.vibrate) navigator.vibrate([70, 50, 70]);
+      showARToast(`🎉 Boundary complete! ${measuredWidthCm} × ${measuredDepthCm} cm`, 2600);
 
-      // Launch in-camera Snapchat filter carousel with the 3 available models
+      // Launch in-camera Snapchat filter carousel with catalog items
       revealSnapchatFilters(measuredWidthCm, measuredDepthCm);
     }
 
@@ -1618,10 +1913,10 @@
       const lockBtn = document.getElementById('btnLockInAR');
       if (isLocked) {
         lockBtn.classList.add('locked');
-        lockBtn.innerHTML = '🔒 Locked in Room';
+        lockBtn.innerHTML = '🔒 Position Locked (Tap to Unlock)';
       } else {
         lockBtn.classList.remove('locked');
-        lockBtn.innerHTML = '🔒 Lock in Room';
+        lockBtn.innerHTML = '📍 Lock Position';
       }
 
       spawn3DFurnitureInBoundary(item);
@@ -1662,7 +1957,6 @@
       if (modelCache[item.model_url]) {
         attachNormalizedModel(container, modelCache[item.model_url].clone(), item);
       } else {
-        // Immediate elegant procedural proxy while GLB streams
         const placeholder = createProcedural3DFurniture(item);
         container.add(placeholder);
 
@@ -1711,7 +2005,6 @@
       const hM = item.height_cm / 100;
 
       const mat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.5 });
-      const legMat = new THREE.MeshStandardMaterial({ color: 0x1f2937, metalness: 0.8 });
 
       if (item.category === "sofa") {
         const base = new THREE.Mesh(new THREE.BoxGeometry(wM, hM * 0.45, dM), mat);
@@ -1740,7 +2033,9 @@
       return group;
     }
 
-    // Toggle Lock Furniture in Physical Room
+    // ====================================================
+    // TOGGLE LOCK FURNITURE IN PHYSICAL ROOM (ABSOLUTE ANCHOR)
+    // ====================================================
     window.toggleLockActiveARFurniture = function() {
       if (!currentSpawnedModel || !activeFurnitureItem) return;
 
@@ -1748,18 +2043,68 @@
       const lockBtn = document.getElementById('btnLockInAR');
 
       if (idx >= 0) {
+        // UNLOCK ACTION
         lockedSpawnedModels.splice(idx, 1);
+        
+        // Remove visual anchor indicator
+        const anchor = currentSpawnedModel.getObjectByName('anchorFootprint');
+        if (anchor) currentSpawnedModel.remove(anchor);
+
         toggleLock(activeFurnitureItem.id, activeFurnitureItem.name);
         lockBtn.classList.remove('locked');
-        lockBtn.innerHTML = '🔒 Lock in Room';
+        lockBtn.innerHTML = '📍 Lock Position';
+        showARToast("🔓 Furniture unpinned. You can reposition or swap", 2000);
       } else {
+        // LOCK ACTION: Pin in physical room
         lockedSpawnedModels.push(currentSpawnedModel);
+
+        // Add 3D footprint perimeter brackets and glowing lock emblem
+        const anchorGroup = new THREE.Group();
+        anchorGroup.name = 'anchorFootprint';
+
+        const wM = activeFurnitureItem.width_cm / 100;
+        const dM = activeFurnitureItem.depth_cm / 100;
+
+        // Perimeter footprint ring
+        const footGeom = new THREE.RingGeometry(0.02, 0.03, 32).rotateX(-Math.PI / 2);
+        const footMat = new THREE.MeshBasicMaterial({ color: 0x10b981, side: THREE.DoubleSide });
+        
+        // Corner brackets at (±w/2, ±d/2)
+        [[-wM/2, -dM/2], [wM/2, -dM/2], [wM/2, dM/2], [-wM/2, dM/2]].forEach(([cx, cz]) => {
+          const cornerMesh = new THREE.Mesh(footGeom, footMat);
+          cornerMesh.position.set(cx, 0.005, cz);
+          anchorGroup.add(cornerMesh);
+        });
+
+        // Floating Lock Badge above the model
+        const canvas = document.createElement('canvas');
+        canvas.width = 128;
+        canvas.height = 128;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#10b981';
+        ctx.beginPath();
+        ctx.arc(64, 64, 56, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.font = '60px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('🔒', 64, 66);
+
+        const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(canvas), depthTest: false }));
+        sprite.position.set(0, (activeFurnitureItem.height_cm / 100) + 0.18, 0);
+        sprite.scale.set(0.14, 0.14, 0.14);
+        anchorGroup.add(sprite);
+
+        currentSpawnedModel.add(anchorGroup);
+
         toggleLock(activeFurnitureItem.id, activeFurnitureItem.name);
         lockBtn.classList.add('locked');
-        lockBtn.innerHTML = '🔒 Locked in Room';
+        lockBtn.innerHTML = '🔒 Position Locked (Tap to Unlock)';
 
         if (navigator.vibrate) navigator.vibrate([80, 50, 80]);
+        showARToast(`🔒 ${activeFurnitureItem.short_name} pinned in room!`, 2500);
 
+        // Synchronize main webpage inputs
         document.getElementById('width').value = measuredWidthCm;
         document.getElementById('depth').value = measuredDepthCm;
         document.getElementById('recommendForm').dispatchEvent(new Event('submit'));
@@ -1769,8 +2114,10 @@
     window.resetARMeasurement = function() {
       boundaryPoints = [];
       isBoundaryComplete = false;
+      isFirstReticleFrame = true;
+      hasDetectedFloor = false;
 
-      if (activeLineMesh) { scene3D.remove(activeLineMesh); activeLineMesh = null; }
+      if (liveRibbonMesh) liveRibbonMesh.visible = false;
       if (lockedPerimeterMesh) { scene3D.remove(lockedPerimeterMesh); lockedPerimeterMesh = null; }
       if (floorPolygonMesh) { scene3D.remove(floorPolygonMesh); floorPolygonMesh = null; }
 

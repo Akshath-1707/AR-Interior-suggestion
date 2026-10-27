@@ -321,6 +321,7 @@ GameObject:
   - component: {fileID: 630995712}
   - component: {fileID: 630995711}
   - component: {fileID: 630995710}
+  - component: {fileID: 630995717}
   m_Layer: 0
   m_Name: XR Origin
   m_TagString: Untagged
@@ -340,7 +341,11 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: e06e0f73d0b5ec949b2460d3a2ac4f2e, type: 3}
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::ARInterior.FurnitureSpawner
-  spawnParent: {fileID: 0}
+  currentActiveObject: {fileID: 0}
+  lockedFurnitureObjects: []
+  sofaPrefab: {fileID: 0}
+  chairPrefab: {fileID: 0}
+  deskPrefab: {fileID: 0}
 --- !u!114 &630995711
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -367,8 +372,14 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::ARInterior.ARSpaceMeasurer
   raycastManager: {fileID: 630995713}
-  pinMarkerPrefab: {fileID: 5695740376222175791, guid: 8392d0f6de8edef47b3885da5358e820, type: 3}
   lineRenderer: {fileID: 0}
+  pinPrefab: {fileID: 5695740376222175791, guid: 8392d0f6de8edef47b3885da5358e820, type: 3}
+  arCamera: {fileID: 0}
+  currentDistanceCm: 0
+  lockedWidthCm: 0
+  lockedDepthCm: 0
+  isMeasuring: 0
+  isMeasurementLocked: 0
 --- !u!114 &630995713
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -435,6 +446,24 @@ Transform:
   - {fileID: 676682993}
   m_Father: {fileID: 0}
   m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
+--- !u!114 &630995717
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 630995709}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 99a2383f8ac628a46bd0f5f7f3b6ce05, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: Assembly-CSharp::ARInterior.ARUIManager
+  measurer: {fileID: 0}
+  spawner: {fileID: 0}
+  apiClient: {fileID: 0}
+  sofa3DModel: {fileID: 0}
+  chair3DModel: {fileID: 0}
+  desk3DModel: {fileID: 0}
 --- !u!1 &676682992
 GameObject:
   m_ObjectHideFlags: 0
@@ -446,7 +475,7 @@ GameObject:
   - component: {fileID: 676682993}
   m_Layer: 0
   m_Name: Camera Offset
-  m_TagString: Untagged
+  m_TagString: MainCamera
   m_Icon: {fileID: 0}
   m_NavMeshLayer: 0
   m_StaticEditorFlags: 0
