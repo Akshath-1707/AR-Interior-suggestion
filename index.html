@@ -450,6 +450,7 @@
       height: 100%;
       z-index: 2;
       pointer-events: auto;
+      touch-action: none;
     }
 
     /* Top HUD Instruction Pill with 4 Progress Dots */
@@ -921,9 +922,6 @@
           <div class="toolbar-sub" id="tbFurnitureSub">Fits measured boundary (25 cm clearance)</div>
         </div>
         <div class="toolbar-actions">
-          <button class="btn-ar-rotate" id="btnRotateAR" onclick="rotateActiveARFurniture()">
-            ↻ Rotate
-          </button>
           <button class="btn-ar-lock" id="btnLockInAR" onclick="toggleLockActiveARFurniture()">
             📍 Lock Position
           </button>
@@ -1350,11 +1348,17 @@
       const euler = new THREE.Euler();
       const q0 = new THREE.Quaternion();
       const q1 = new THREE.Quaternion(-Math.sqrt(0.5), 0, 0, Math.sqrt(0.5));
+      const targetQuat = new THREE.Quaternion();
 
       euler.set(beta, alpha, -gamma, 'YXZ');
-      camera3D.quaternion.setFromEuler(euler);
-      camera3D.quaternion.multiply(q1);
-      camera3D.quaternion.multiply(q0.setFromAxisAngle(zee, -orient));
+      targetQuat.setFromEuler(euler);
+      targetQuat.multiply(q1);
+      targetQuat.multiply(q0.setFromAxisAngle(zee, -orient));
+
+      // Dead-zone + slerp smoothing eliminates gyro/compass micro-shakes
+      if (camera3D.quaternion.angleTo(targetQuat) > 0.006) {
+        camera3D.quaternion.slerp(targetQuat, 0.22);
+      }
     }
 
     window.openARMeasureExperience = async function() {
@@ -1505,9 +1509,12 @@
       const ribbonMat = new THREE.MeshBasicMaterial({
         color: 0xfbbf24,
         side: THREE.DoubleSide,
+        depthTest: false,
         depthWrite: false
       });
       liveRibbonMesh = new THREE.Mesh(liveRibbonGeom, ribbonMat);
+      liveRibbonMesh.frustumCulled = false; // Prevent Three.js from culling tape when origin (0,0,0) leaves view
+      liveRibbonMesh.renderOrder = 10;
       liveRibbonMesh.visible = false;
       scene3D.add(liveRibbonMesh);
     }
@@ -1583,14 +1590,17 @@
             reticlePulseRing.scale.set(s, s, s);
           }
 
-          // Keep XRAnchor-backed pins locked to real-world space if supported
+          // Keep XRAnchor-backed pins & locked models steady (3cm dead-zone ignores 1-5mm SLAM micro-shakes)
           for (let i = 0; i < pinnedAnchors.length; i++) {
             const item = pinnedAnchors[i];
             if (item && item.anchor && item.mesh) {
               const anchorPose = frame.getPose(item.anchor.anchorSpace, xrRefSpace);
               if (anchorPose) {
                 const ap = anchorPose.transform.position;
-                item.mesh.position.set(ap.x, ap.y, ap.z);
+                const targetVec = new THREE.Vector3(ap.x, ap.y, ap.z);
+                if (item.mesh.position.distanceTo(targetVec) > 0.03) {
+                  item.mesh.position.lerp(targetVec, 0.12);
+                }
               }
             }
           }
@@ -1678,6 +1688,7 @@
       pos[9] = toPos.x + nx;   pos[10] = elevatedY; pos[11] = toPos.z + nz;
 
       liveRibbonGeom.attributes.position.needsUpdate = true;
+      liveRibbonGeom.computeBoundingSphere();
       liveRibbonMesh.visible = true;
 
       // Real-time floating dimension badge in cm
@@ -1937,23 +1948,67 @@
       }
     });
 
-    // Drag left/right on screen after boundary is complete to freely rotate furniture
+    // Hand rotation: 1-finger drag OR 2-finger twist on screen after boundary is complete
     let isDraggingRotate = false;
     let lastRotateTouchX = 0;
+    let lastTwoFingerAngle = null;
 
+    function getTouchAngle(t1, t2) {
+      return Math.atan2(t2.clientY - t1.clientY, t2.clientX - t1.clientX);
+    }
+
+    threeCanvas.addEventListener('touchstart', (e) => {
+      if (!isBoundaryComplete || !currentSpawnedModel) return;
+      if (lockedSpawnedModels.includes(currentSpawnedModel)) return;
+      if (e.touches.length === 2) {
+        isDraggingRotate = false;
+        lastTwoFingerAngle = getTouchAngle(e.touches[0], e.touches[1]);
+      } else if (e.touches.length === 1) {
+        isDraggingRotate = true;
+        lastTwoFingerAngle = null;
+        lastRotateTouchX = e.touches[0].clientX;
+      }
+    }, { passive: false });
+
+    threeCanvas.addEventListener('touchmove', (e) => {
+      if (!isBoundaryComplete || !currentSpawnedModel) return;
+      if (lockedSpawnedModels.includes(currentSpawnedModel)) return;
+      e.preventDefault();
+      if (e.touches.length === 2 && lastTwoFingerAngle !== null) {
+        const newAngle = getTouchAngle(e.touches[0], e.touches[1]);
+        let delta = newAngle - lastTwoFingerAngle;
+        if (delta > Math.PI) delta -= Math.PI * 2;
+        if (delta < -Math.PI) delta += Math.PI * 2;
+        currentSpawnedModel.rotation.y -= delta;
+        lastTwoFingerAngle = newAngle;
+      } else if (e.touches.length === 1 && isDraggingRotate) {
+        const dx = e.touches[0].clientX - lastRotateTouchX;
+        lastRotateTouchX = e.touches[0].clientX;
+        currentSpawnedModel.rotation.y += dx * 0.014;
+      }
+    }, { passive: false });
+
+    threeCanvas.addEventListener('touchend', () => {
+      isDraggingRotate = false;
+      lastTwoFingerAngle = null;
+    });
+
+    // Mouse / stylus fallback for desktop testing
     threeCanvas.addEventListener('pointerdown', (e) => {
-      if (isBoundaryComplete && currentSpawnedModel) {
+      if (e.pointerType === 'touch') return;
+      if (isBoundaryComplete && currentSpawnedModel && !lockedSpawnedModels.includes(currentSpawnedModel)) {
         isDraggingRotate = true;
         lastRotateTouchX = e.clientX;
       }
     });
 
     threeCanvas.addEventListener('pointermove', (e) => {
+      if (e.pointerType === 'touch') return;
       if (!isDraggingRotate || !isBoundaryComplete || !currentSpawnedModel) return;
       if (lockedSpawnedModels.includes(currentSpawnedModel)) return;
       const dx = e.clientX - lastRotateTouchX;
       lastRotateTouchX = e.clientX;
-      currentSpawnedModel.rotation.y += dx * 0.012;
+      currentSpawnedModel.rotation.y += dx * 0.014;
     });
 
     window.addEventListener('pointerup', () => {
