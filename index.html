@@ -675,6 +675,20 @@
       gap: 8px;
     }
 
+    .btn-ar-rotate {
+      background: rgba(51, 65, 85, 0.9);
+      color: #f8fafc;
+      border: 1px solid rgba(255, 255, 255, 0.25);
+      padding: 9px 13px;
+      border-radius: 10px;
+      font-size: 0.82rem;
+      font-weight: 700;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
     .btn-ar-lock {
       background: #10b981;
       color: #ffffff;
@@ -907,8 +921,11 @@
           <div class="toolbar-sub" id="tbFurnitureSub">Fits measured boundary (25 cm clearance)</div>
         </div>
         <div class="toolbar-actions">
+          <button class="btn-ar-rotate" id="btnRotateAR" onclick="rotateActiveARFurniture()">
+            ↻ Rotate
+          </button>
           <button class="btn-ar-lock" id="btnLockInAR" onclick="toggleLockActiveARFurniture()">
-            🔒 Lock in Room
+            📍 Lock Position
           </button>
         </div>
       </div>
@@ -1308,7 +1325,43 @@
       }, duration);
     }
 
+    // Fallback Gyroscope State (so camera rotates 1:1 with phone when WebXR is unavailable)
+    let fallbackGyroEnabled = false;
+    let fallbackDeviceAlpha = 0, fallbackDeviceBeta = 0, fallbackDeviceGamma = 0;
+    let fallbackBaseAlpha = null;
+
+    function handleFallbackDeviceOrientation(e) {
+      if (e.alpha === null || e.beta === null || e.gamma === null) return;
+      if (fallbackBaseAlpha === null) fallbackBaseAlpha = e.alpha;
+      fallbackDeviceAlpha = e.alpha - fallbackBaseAlpha;
+      fallbackDeviceBeta = e.beta;
+      fallbackDeviceGamma = e.gamma;
+      fallbackGyroEnabled = true;
+    }
+
+    function updateFallbackCameraFromGyro() {
+      if (!fallbackGyroEnabled || !camera3D) return;
+      const alpha = THREE.MathUtils.degToRad(fallbackDeviceAlpha);
+      const beta = THREE.MathUtils.degToRad(fallbackDeviceBeta);
+      const gamma = THREE.MathUtils.degToRad(fallbackDeviceGamma);
+      const orient = window.orientation ? THREE.MathUtils.degToRad(window.orientation) : 0;
+
+      const zee = new THREE.Vector3(0, 0, 1);
+      const euler = new THREE.Euler();
+      const q0 = new THREE.Quaternion();
+      const q1 = new THREE.Quaternion(-Math.sqrt(0.5), 0, 0, Math.sqrt(0.5));
+
+      euler.set(beta, alpha, -gamma, 'YXZ');
+      camera3D.quaternion.setFromEuler(euler);
+      camera3D.quaternion.multiply(q1);
+      camera3D.quaternion.multiply(q0.setFromAxisAngle(zee, -orient));
+    }
+
     window.openARMeasureExperience = async function() {
+      // Request iOS 13+ Motion/Gyro permission inside user gesture if needed
+      if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
+        try { await DeviceOrientationEvent.requestPermission(); } catch (e) {}
+      }
       if (navigator.xr && await navigator.xr.isSessionSupported('immersive-ar')) {
         startWebXRPointSession();
       } else {
@@ -1365,9 +1418,12 @@
         arContainer.style.display = 'flex';
 
         initThreeARScene(false);
+        fallbackGyroEnabled = false;
+        fallbackBaseAlpha = null;
+        window.addEventListener('deviceorientation', handleFallbackDeviceOrientation);
         resetARMeasurement();
         requestAnimationFrame(renderFallbackCameraPointFrame);
-        showARToast("📱 Tap anywhere on screen or Shutter to place corners", 3000);
+        showARToast("📱 Tap anywhere on floor to set Point A (Gyro active)", 3000);
       } catch (err) {
         alert("Camera access denied or unavailable: " + err.message);
         arContainer.style.display = 'none';
@@ -1513,8 +1569,9 @@
           if (isFirstReticleFrame || smoothedReticlePos.distanceTo(rawTargetPos) > 1.5) {
             smoothedReticlePos.copy(rawTargetPos);
             isFirstReticleFrame = false;
-          } else {
-            smoothedReticlePos.lerp(rawTargetPos, 0.35);
+          } else if (smoothedReticlePos.distanceTo(rawTargetPos) > 0.015) {
+            // 1.5 cm dead-zone keeps reticle completely still when hand is steady
+            smoothedReticlePos.lerp(rawTargetPos, 0.28);
           }
 
           smoothedReticlePos.y = fixedFloorY;
@@ -1554,6 +1611,7 @@
     function renderFallbackCameraPointFrame() {
       if (arContainer.style.display !== 'flex') return;
 
+      updateFallbackCameraFromGyro();
       fixedFloorY = 0.0; // Fallback camera is at (0, 1.4, 1.8), floor is y = 0
       const camPos = new THREE.Vector3();
       const camDir = new THREE.Vector3();
@@ -1879,6 +1937,29 @@
       }
     });
 
+    // Drag left/right on screen after boundary is complete to freely rotate furniture
+    let isDraggingRotate = false;
+    let lastRotateTouchX = 0;
+
+    threeCanvas.addEventListener('pointerdown', (e) => {
+      if (isBoundaryComplete && currentSpawnedModel) {
+        isDraggingRotate = true;
+        lastRotateTouchX = e.clientX;
+      }
+    });
+
+    threeCanvas.addEventListener('pointermove', (e) => {
+      if (!isDraggingRotate || !isBoundaryComplete || !currentSpawnedModel) return;
+      if (lockedSpawnedModels.includes(currentSpawnedModel)) return;
+      const dx = e.clientX - lastRotateTouchX;
+      lastRotateTouchX = e.clientX;
+      currentSpawnedModel.rotation.y += dx * 0.012;
+    });
+
+    window.addEventListener('pointerup', () => {
+      isDraggingRotate = false;
+    });
+
     // ====================================================
     // SNAPCHAT-STYLE FILTER CAROUSEL FOR AVAILABLE MODELS
     // ====================================================
@@ -2055,6 +2136,19 @@
     }
 
     // ====================================================
+    // ROTATE ACTIVE FURNITURE (45° BUTTON + DRAG GESTURE)
+    // ====================================================
+    window.rotateActiveARFurniture = function() {
+      if (!currentSpawnedModel) return;
+      if (lockedSpawnedModels.includes(currentSpawnedModel)) {
+        showARToast("🔒 Unlock position first to rotate", 1800);
+        return;
+      }
+      currentSpawnedModel.rotation.y += Math.PI / 4; // 45 degrees per tap
+      if (navigator.vibrate) navigator.vibrate(25);
+    };
+
+    // ====================================================
     // TOGGLE LOCK FURNITURE IN PHYSICAL ROOM (ABSOLUTE ANCHOR)
     // ====================================================
     window.toggleLockActiveARFurniture = function() {
@@ -2078,6 +2172,18 @@
       } else {
         // LOCK ACTION: Pin in physical room
         lockedSpawnedModels.push(currentSpawnedModel);
+
+        // Attach native WebXR XRAnchor to locked furniture so it stays physically pinned during camera rotation
+        if (latestXRFrame && latestXRFrame.createAnchor && xrRefSpace && typeof XRRigidTransform !== 'undefined') {
+          try {
+            const p = currentSpawnedModel.position;
+            const anchorTransform = new XRRigidTransform({ x: p.x, y: p.y, z: p.z, w: 1 });
+            const lockedModelRef = currentSpawnedModel;
+            latestXRFrame.createAnchor(anchorTransform, xrRefSpace).then((anchor) => {
+              pinnedAnchors.push({ anchor, mesh: lockedModelRef });
+            }).catch(() => {});
+          } catch (e) {}
+        }
 
         // Add 3D footprint perimeter brackets and glowing lock emblem
         const anchorGroup = new THREE.Group();
@@ -2173,6 +2279,7 @@
     };
 
     window.closeARMeasureExperience = function() {
+      window.removeEventListener('deviceorientation', handleFallbackDeviceOrientation);
       if (xrSession) {
         xrSession.end();
         xrSession = null;
