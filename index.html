@@ -1283,7 +1283,6 @@
     let latestXRViewMatrix = null;
     let latestXRProjMatrix = null;
     let latestXRFrame = null;
-    const pinnedAnchors = []; // Optional XRAnchor entries for zero-drift world locking
 
     // Boundary points & visual 3D geometries
     let boundaryPoints = [];
@@ -1392,10 +1391,14 @@
         // Use the EXACT same 'local' reference space as Three.js renderer to prevent coordinate drift
         xrRefSpace = renderer3D.xr.getReferenceSpace();
 
-        // Optional single-shot hit-test source for initial floor height calibration only
+        // Plane-first hit-test source for accurate physical floor elevation before Point A
         try {
           const viewerSpace = await xrSession.requestReferenceSpace('viewer');
-          xrHitTestSource = await xrSession.requestHitTestSource({ space: viewerSpace });
+          try {
+            xrHitTestSource = await xrSession.requestHitTestSource({ space: viewerSpace, entityTypes: ['plane'] });
+          } catch (e) {
+            xrHitTestSource = await xrSession.requestHitTestSource({ space: viewerSpace });
+          }
         } catch (err) {
           xrHitTestSource = null;
         }
@@ -1403,7 +1406,7 @@
         renderer3D.setAnimationLoop(renderWebXRPointFrame);
 
         resetARMeasurement();
-        showARToast("👆 Tap anywhere on floor (or Shutter) to set Point A", 2800);
+        showARToast("👆 Aim at floor & tap Point A", 2800);
       } catch (err) {
         console.warn("WebXR request failed, falling back to camera AR:", err);
         startFallbackCameraPointAR();
@@ -1424,10 +1427,9 @@
         initThreeARScene(false);
         fallbackGyroEnabled = false;
         fallbackBaseAlpha = null;
-        window.addEventListener('deviceorientation', handleFallbackDeviceOrientation);
         resetARMeasurement();
         requestAnimationFrame(renderFallbackCameraPointFrame);
-        showARToast("📱 Tap anywhere on floor to set Point A (Gyro active)", 3000);
+        showARToast("📱 Tap 4 corners on floor to set boundary", 3000);
       } catch (err) {
         alert("Camera access denied or unavailable: " + err.message);
         arContainer.style.display = 'none';
@@ -1452,12 +1454,14 @@
       dirLight.position.set(2, 8, 4);
       scene3D.add(dirLight);
 
-      renderer3D = new THREE.WebGLRenderer({ canvas: threeCanvas, antialias: true, alpha: true, powerPreference: "high-performance" });
-      renderer3D.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-      renderer3D.setSize(window.innerWidth, window.innerHeight);
+      if (!renderer3D) {
+        renderer3D = new THREE.WebGLRenderer({ canvas: threeCanvas, antialias: true, alpha: true, powerPreference: "high-performance" });
+        renderer3D.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        renderer3D.setSize(window.innerWidth, window.innerHeight);
+      }
 
+      renderer3D.xr.enabled = isWebXR;
       if (isWebXR) {
-        renderer3D.xr.enabled = true;
         renderer3D.xr.setReferenceSpaceType('local');
       }
 
@@ -1542,68 +1546,65 @@
           const viewerQuat = new THREE.Quaternion(q.x, q.y, q.z, q.w);
           const camDir = new THREE.Vector3(0, 0, -1).applyQuaternion(viewerQuat);
 
-          // Optional one-time initial floor height calibration BEFORE any point is placed.
-          // Once calibrated (or once Point A is placed), fixedFloorY is FROZEN so it never drifts!
-          if (!hasCalibratedFloor && boundaryPoints.length === 0 && xrHitTestSource) {
+          // Before Point A is dropped, continuously refine floor elevation from real WebXR plane hit-test.
+          // Once Point A is dropped, fixedFloorY is FROZEN so all 4 points sit on one flat floor plane.
+          let hasDirectFloorHit = false;
+          if (boundaryPoints.length === 0 && xrHitTestSource) {
             const hitTestResults = frame.getHitTestResults(xrHitTestSource);
             if (hitTestResults.length > 0) {
               const pose = hitTestResults[0].getPose(xrRefSpace);
               if (pose) {
-                const hitY = pose.transform.position.y;
-                if (hitY < viewerPos.y - 0.5 && hitY > viewerPos.y - 2.2) {
-                  fixedFloorY = hitY;
+                const hp = pose.transform.position;
+                if (hp.y < viewerPos.y - 0.5 && hp.y > viewerPos.y - 2.2) {
+                  fixedFloorY = hasCalibratedFloor ? THREE.MathUtils.lerp(fixedFloorY, hp.y, 0.35) : hp.y;
                   hasCalibratedFloor = true;
+                  rawTargetPos.set(hp.x, fixedFloorY, hp.z);
+                  hasDirectFloorHit = true;
                 }
               }
             }
           }
 
-          // Pure 6DoF raycast onto frozen ground plane y = fixedFloorY (0ms, zero hit-test jitter!)
-          if (camDir.y < -0.05) {
-            const t = (fixedFloorY - viewerPos.y) / camDir.y;
-            if (t > 0.15 && t < 10.0) {
-              rawTargetPos.copy(viewerPos).addScaledVector(camDir, t);
+          if (!hasDirectFloorHit) {
+            // Pure 6DoF raycast onto calibrated ground plane y = fixedFloorY
+            if (camDir.y < -0.05) {
+              const t = (fixedFloorY - viewerPos.y) / camDir.y;
+              if (t > 0.15 && t < 10.0) {
+                rawTargetPos.copy(viewerPos).addScaledVector(camDir, t);
+              }
+            } else {
+              // Level or upward phone tilt: place reticle 1.6m ahead on floor plane
+              rawTargetPos.set(
+                viewerPos.x + camDir.x * 1.6,
+                fixedFloorY,
+                viewerPos.z + camDir.z * 1.6
+              );
+            }
+          }
+
+          if (!isBoundaryComplete) {
+            if (isFirstReticleFrame || smoothedReticlePos.distanceTo(rawTargetPos) > 1.5) {
+              smoothedReticlePos.copy(rawTargetPos);
+              isFirstReticleFrame = false;
+            } else if (smoothedReticlePos.distanceTo(rawTargetPos) > 0.015) {
+              // 1.5 cm dead-zone keeps reticle completely still when hand is steady
+              smoothedReticlePos.lerp(rawTargetPos, 0.28);
+            }
+
+            smoothedReticlePos.y = fixedFloorY;
+            reticle3D.position.copy(smoothedReticlePos);
+            reticle3D.visible = true;
+
+            if (reticlePulseRing) {
+              const s = 1.0 + 0.12 * Math.sin(timestamp * 0.006);
+              reticlePulseRing.scale.set(s, s, s);
             }
           } else {
-            // Level or upward phone tilt: place reticle 1.6m ahead on floor plane
-            rawTargetPos.set(
-              viewerPos.x + camDir.x * 1.6,
-              fixedFloorY,
-              viewerPos.z + camDir.z * 1.6
-            );
+            reticle3D.visible = false;
           }
 
-          if (isFirstReticleFrame || smoothedReticlePos.distanceTo(rawTargetPos) > 1.5) {
-            smoothedReticlePos.copy(rawTargetPos);
-            isFirstReticleFrame = false;
-          } else if (smoothedReticlePos.distanceTo(rawTargetPos) > 0.015) {
-            // 1.5 cm dead-zone keeps reticle completely still when hand is steady
-            smoothedReticlePos.lerp(rawTargetPos, 0.28);
-          }
-
-          smoothedReticlePos.y = fixedFloorY;
-          reticle3D.position.copy(smoothedReticlePos);
-          reticle3D.visible = true;
-
-          if (reticlePulseRing) {
-            const s = 1.0 + 0.12 * Math.sin(timestamp * 0.006);
-            reticlePulseRing.scale.set(s, s, s);
-          }
-
-          // Keep XRAnchor-backed pins & locked models steady (3cm dead-zone ignores 1-5mm SLAM micro-shakes)
-          for (let i = 0; i < pinnedAnchors.length; i++) {
-            const item = pinnedAnchors[i];
-            if (item && item.anchor && item.mesh) {
-              const anchorPose = frame.getPose(item.anchor.anchorSpace, xrRefSpace);
-              if (anchorPose) {
-                const ap = anchorPose.transform.position;
-                const targetVec = new THREE.Vector3(ap.x, ap.y, ap.z);
-                if (item.mesh.position.distanceTo(targetVec) > 0.03) {
-                  item.mesh.position.lerp(targetVec, 0.12);
-                }
-              }
-            }
-          }
+          // Points and placed 3D models remain 100% world-locked in Three.js coordinates
+          // without artificial lerp jitter or anchor drift.
 
           if (boundaryPoints.length > 0 && boundaryPoints.length < 4 && !isBoundaryComplete) {
             const lastLockedPt = boundaryPoints[boundaryPoints.length - 1];
@@ -1618,32 +1619,37 @@
     }
 
     // Fallback render loop for standard desktop / mobile browsers without WebXR
+    // Keeps camera completely steady so pins and boundary area NEVER move or react to camera shakes
     function renderFallbackCameraPointFrame() {
       if (arContainer.style.display !== 'flex') return;
 
-      updateFallbackCameraFromGyro();
-      fixedFloorY = 0.0; // Fallback camera is at (0, 1.4, 1.8), floor is y = 0
-      const camPos = new THREE.Vector3();
-      const camDir = new THREE.Vector3();
-      camera3D.getWorldPosition(camPos);
-      camera3D.getWorldDirection(camDir);
+      fixedFloorY = 0.0; // Fallback camera is fixed at (0, 1.4, 1.8), floor is y = 0
 
-      if (camDir.y < -0.05) {
-        const t = (fixedFloorY - camPos.y) / camDir.y;
-        if (t > 0 && t < 10) rawTargetPos.copy(camPos).addScaledVector(camDir, t);
-      } else {
-        rawTargetPos.set(0, fixedFloorY, 0);
-      }
+      if (!isBoundaryComplete) {
+        const camPos = new THREE.Vector3();
+        const camDir = new THREE.Vector3();
+        camera3D.getWorldPosition(camPos);
+        camera3D.getWorldDirection(camDir);
 
-      if (isFirstReticleFrame) {
-        smoothedReticlePos.copy(rawTargetPos);
-        isFirstReticleFrame = false;
+        if (camDir.y < -0.05) {
+          const t = (fixedFloorY - camPos.y) / camDir.y;
+          if (t > 0 && t < 10) rawTargetPos.copy(camPos).addScaledVector(camDir, t);
+        } else {
+          rawTargetPos.set(0, fixedFloorY, 0);
+        }
+
+        if (isFirstReticleFrame) {
+          smoothedReticlePos.copy(rawTargetPos);
+          isFirstReticleFrame = false;
+        } else {
+          smoothedReticlePos.lerp(rawTargetPos, 0.35);
+        }
+        smoothedReticlePos.y = fixedFloorY;
+        reticle3D.position.copy(smoothedReticlePos);
+        reticle3D.visible = true;
       } else {
-        smoothedReticlePos.lerp(rawTargetPos, 0.35);
+        reticle3D.visible = false;
       }
-      smoothedReticlePos.y = fixedFloorY;
-      reticle3D.position.copy(smoothedReticlePos);
-      reticle3D.visible = true;
 
       if (boundaryPoints.length > 0 && boundaryPoints.length < 4 && !isBoundaryComplete) {
         updateLiveStretchingRibbon(boundaryPoints[boundaryPoints.length - 1], smoothedReticlePos);
@@ -1738,15 +1744,7 @@
 
       const pinGroup = createPermanentWorldPin(currentPos, pointLabels[idx]);
 
-      // Attach native WebXR anchor if supported so pin stays physically locked in room
-      if (latestXRFrame && latestXRFrame.createAnchor && xrRefSpace && typeof XRRigidTransform !== 'undefined') {
-        try {
-          const anchorTransform = new XRRigidTransform({ x: currentPos.x, y: currentPos.y, z: currentPos.z, w: 1 });
-          latestXRFrame.createAnchor(anchorTransform, xrRefSpace).then((anchor) => {
-            pinnedAnchors.push({ anchor, mesh: pinGroup });
-          }).catch(() => {});
-        } catch (e) {}
-      }
+      // Permanent pin is placed directly in Three.js world scene coordinates (zero drift)
 
       if (navigator.vibrate) navigator.vibrate(45);
       document.getElementById('btnArReset').style.display = 'inline-block';
@@ -1861,6 +1859,7 @@
       isBoundaryComplete = true;
 
       if (liveRibbonMesh) liveRibbonMesh.visible = false;
+      if (reticle3D) reticle3D.visible = false;
 
       const p0 = boundaryPoints[0];
       const p1 = boundaryPoints[1];
@@ -1925,7 +1924,8 @@
 
       const raycaster = new THREE.Raycaster();
       if (xrSession && latestXRViewMatrix && latestXRProjMatrix) {
-        const tempCam = new THREE.Camera();
+        const tempCam = new THREE.PerspectiveCamera();
+        tempCam.matrixAutoUpdate = false;
         tempCam.matrixWorld.fromArray(latestXRViewMatrix);
         tempCam.matrixWorldInverse.copy(tempCam.matrixWorld).invert();
         tempCam.projectionMatrix.fromArray(latestXRProjMatrix);
@@ -2228,17 +2228,7 @@
         // LOCK ACTION: Pin in physical room
         lockedSpawnedModels.push(currentSpawnedModel);
 
-        // Attach native WebXR XRAnchor to locked furniture so it stays physically pinned during camera rotation
-        if (latestXRFrame && latestXRFrame.createAnchor && xrRefSpace && typeof XRRigidTransform !== 'undefined') {
-          try {
-            const p = currentSpawnedModel.position;
-            const anchorTransform = new XRRigidTransform({ x: p.x, y: p.y, z: p.z, w: 1 });
-            const lockedModelRef = currentSpawnedModel;
-            latestXRFrame.createAnchor(anchorTransform, xrRefSpace).then((anchor) => {
-              pinnedAnchors.push({ anchor, mesh: lockedModelRef });
-            }).catch(() => {});
-          } catch (e) {}
-        }
+        // Furniture position is locked directly at current world coordinates (zero drift)
 
         // Add 3D footprint perimeter brackets and glowing lock emblem
         const anchorGroup = new THREE.Group();
@@ -2300,12 +2290,6 @@
       hasCalibratedFloor = false;
       fixedFloorY = xrSession ? -1.25 : 0.0;
 
-      while (pinnedAnchors.length > 0) {
-        const item = pinnedAnchors.pop();
-        if (item && item.anchor && item.anchor.delete) {
-          try { item.anchor.delete(); } catch (e) {}
-        }
-      }
 
       if (liveRibbonMesh) liveRibbonMesh.visible = false;
       if (lockedPerimeterMesh) { scene3D.remove(lockedPerimeterMesh); lockedPerimeterMesh = null; }
@@ -2335,8 +2319,11 @@
 
     window.closeARMeasureExperience = function() {
       window.removeEventListener('deviceorientation', handleFallbackDeviceOrientation);
+      if (renderer3D) {
+        renderer3D.setAnimationLoop(null);
+      }
       if (xrSession) {
-        xrSession.end();
+        try { xrSession.end(); } catch (e) {}
         xrSession = null;
       }
       if (mediaCameraStream) {
@@ -2346,6 +2333,16 @@
       arContainer.style.display = 'none';
       document.getElementById('recommendForm').dispatchEvent(new Event('submit'));
     };
+
+    // Prevent UI touches and clicks from triggering canvas raycasts
+    const stopUiBubbling = (el) => {
+      if (!el) return;
+      ['click', 'touchstart', 'touchend', 'pointerdown', 'pointerup'].forEach(evt => {
+        el.addEventListener(evt, (e) => e.stopPropagation(), { passive: true });
+      });
+    };
+    stopUiBubbling(document.querySelector('.ar-camera-bottom'));
+    stopUiBubbling(document.querySelector('.ar-hud-top'));
 
     // Initial setup
     drawRuler();
