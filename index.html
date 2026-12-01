@@ -1332,6 +1332,7 @@
 
     let scene3D, camera3D, renderer3D;
     let reticle3D = null;
+    let reticleOuterRing = null;
     let reticlePulseRing = null;
 
     // Floor tracking & smoothing state
@@ -1340,14 +1341,14 @@
     let hasCalibratedFloor = false;
     let isFirstReticleFrame = true;
     let lastActionTime = 0;
+    let xrScanStartTime = 0;
+    let xrTipShown = false;
     const rawTargetPos = new THREE.Vector3(0, -1.25, -1.2);
     const smoothedReticlePos = new THREE.Vector3(0, -1.25, -1.2);
 
-    // Latest XR view matrices & individual per-pin surface anchor state
+    // Copied XR view & projection matrices for tap raycasting (never keep ephemeral frame references)
     let latestXRViewMatrix = null;
     let latestXRProjMatrix = null;
-    let pinAnchors = [];
-    let pendingAnchorRequests = [];
 
     // Boundary points & visual 3D geometries
     let boundaryPoints = [];
@@ -1461,7 +1462,7 @@
 
         xrSession.addEventListener('end', closeARMeasureExperience);
 
-        // Use stable 'local' reference space (never teleports global floor origin mid-session on Point 4)
+        // Use stable 'local' reference space (never teleports global floor origin mid-session)
         defaultFloorY = -1.25;
         renderer3D.xr.setReferenceSpaceType('local');
         await renderer3D.xr.setSession(xrSession);
@@ -1469,7 +1470,7 @@
         // Use the EXACT same reference space as Three.js renderer to prevent coordinate drift
         xrRefSpace = renderer3D.xr.getReferenceSpace();
 
-        // Standard universal WebXR hit-test source (matches Google model-viewer & Three.js official AR)
+        // Standard universal WebXR horizontal surface hit-test source
         xrHitTestSource = null;
         try {
           const viewerSpace = await xrSession.requestReferenceSpace('viewer');
@@ -1478,18 +1479,10 @@
           xrHitTestSource = null;
         }
 
-        const modeBadge = document.getElementById('arModeBadge');
-        if (modeBadge) {
-          modeBadge.innerText = '6DoF';
-          modeBadge.style.background = 'rgba(52, 211, 153, 0.14)';
-          modeBadge.style.color = '#a7f3d0';
-          modeBadge.style.borderColor = 'rgba(52, 211, 153, 0.3)';
-        }
-
         renderer3D.setAnimationLoop(renderWebXRPointFrame);
 
         resetARMeasurement();
-        showARToast("Aim at floor & tap to set Corner A", 2200);
+        showARToast(xrHitTestSource ? "Aim slowly at floor to lock surface" : "Aim at floor & tap to set Corner A", 2400);
       } catch (err) {
         console.warn("WebXR request failed, falling back to camera AR:", err);
         startFallbackCameraPointAR();
@@ -1557,16 +1550,16 @@
 
       renderer3D.xr.enabled = isWebXR;
 
-      // Crisp Green AR Reticle (instant on Frame 1, no shake)
+      // Crisp AR Reticle (Amber while scanning floor, Emerald Green once horizontal floor locked)
       reticle3D = new THREE.Group();
       
-      const outerRing = new THREE.Mesh(
+      reticleOuterRing = new THREE.Mesh(
         new THREE.RingGeometry(0.042, 0.052, 36).rotateX(-Math.PI / 2),
         new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide })
       );
       const innerDot = new THREE.Mesh(
         new THREE.CircleGeometry(0.007, 24).rotateX(-Math.PI / 2),
-        new THREE.MeshBasicMaterial({ color: 0x10b981, side: THREE.DoubleSide })
+        new THREE.MeshBasicMaterial({ color: 0x34d399, side: THREE.DoubleSide })
       );
       const crossH = new THREE.Mesh(
         new THREE.PlaneGeometry(0.026, 0.002).rotateX(-Math.PI / 2),
@@ -1579,14 +1572,14 @@
 
       const pulseGeom = new THREE.RingGeometry(0.056, 0.063, 36).rotateX(-Math.PI / 2);
       const pulseMat = new THREE.MeshBasicMaterial({
-        color: 0x10b981,
+        color: 0x34d399,
         transparent: true,
-        opacity: 0.75,
+        opacity: 0.78,
         side: THREE.DoubleSide
       });
       reticlePulseRing = new THREE.Mesh(pulseGeom, pulseMat);
 
-      reticle3D.add(outerRing);
+      reticle3D.add(reticleOuterRing);
       reticle3D.add(innerDot);
       reticle3D.add(crossH);
       reticle3D.add(crossV);
@@ -1614,45 +1607,21 @@
       scene3D.add(liveRibbonMesh);
     }
 
-    // Smoothly keep lines, polygon, and furniture aligned if an individual pin anchor gently relocalizes
-    function syncBoundaryShapesWithPins() {
-      if (lockedPerimeterMesh && boundaryPoints.length >= 2) {
-        const y = boundaryPoints[0].y + 0.004;
-        const pts = boundaryPoints.map(p => new THREE.Vector3(p.x, y, p.z));
-        if (boundaryPoints.length === 4) {
-          pts.push(new THREE.Vector3(boundaryPoints[0].x, y, boundaryPoints[0].z));
-        }
-        const posAttr = lockedPerimeterMesh.geometry.attributes.position;
-        if (posAttr && posAttr.count === pts.length) {
-          for (let i = 0; i < pts.length; i++) {
-            posAttr.setXYZ(i, pts[i].x, pts[i].y, pts[i].z);
-          }
-          posAttr.needsUpdate = true;
-          lockedPerimeterMesh.geometry.computeBoundingSphere();
-        }
+    function setReticleFloorLockedVisual(isLocked) {
+      const col = isLocked ? 0x34d399 : 0xfbbf24;
+      if (reticleOuterRing && reticleOuterRing.material) {
+        reticleOuterRing.material.color.setHex(isLocked ? 0xffffff : 0xfbbf24);
       }
-      if (floorPolygonMesh && boundaryPoints.length === 4) {
-        const elevatedY = boundaryPoints[0].y + 0.003;
-        const arr = floorPolygonMesh.geometry.attributes.position.array;
-        for (let i = 0; i < 4; i++) {
-          arr[i * 3] = boundaryPoints[i].x;
-          arr[i * 3 + 1] = elevatedY;
-          arr[i * 3 + 2] = boundaryPoints[i].z;
-        }
-        floorPolygonMesh.geometry.attributes.position.needsUpdate = true;
-        floorPolygonMesh.geometry.computeBoundingSphere();
-      }
-      if (currentSpawnedModel && boundaryPoints.length === 4) {
-        const cx = (boundaryPoints[0].x + boundaryPoints[1].x + boundaryPoints[2].x + boundaryPoints[3].x) / 4;
-        const cz = (boundaryPoints[0].z + boundaryPoints[1].z + boundaryPoints[2].z + boundaryPoints[3].z) / 4;
-        currentSpawnedModel.position.set(cx, boundaryPoints[0].y, cz);
+      if (reticlePulseRing && reticlePulseRing.material) {
+        reticlePulseRing.material.color.setHex(col);
       }
     }
 
     // ====================================================
-    // STABLE 'local' SPACE + INDIVIDUAL PIN SURFACE ANCHORS
-    // No shared volatile root -> Point 4 never jumps the whole square!
-    // Outliers >25cm ignored, micro-shakes <1.2cm ignored, 15% smooth lerp.
+    // SIMPLE STATIC 'local' FLOOR LOCK AR LOOP
+    // 1. Waits for genuine horizontal plane hit (normal.y > 0.80) so objects never parallax-float
+    // 2. Hard-freezes floor Y + world pins at drop time (zero post-drop movement or vertex drift!)
+    // 3. Smooths reticle XZ with 1.2cm dead-zone (zero hand-tremor shake)
     // ====================================================
     function renderWebXRPointFrame(timestamp, frame) {
       if (frame && xrRefSpace) {
@@ -1660,8 +1629,10 @@
 
         if (viewerPose) {
           if (viewerPose.views && viewerPose.views.length > 0) {
-            latestXRViewMatrix = viewerPose.views[0].transform.matrix;
-            latestXRProjMatrix = viewerPose.views[0].projectionMatrix;
+            if (!latestXRViewMatrix) latestXRViewMatrix = new Float32Array(16);
+            if (!latestXRProjMatrix) latestXRProjMatrix = new Float32Array(16);
+            latestXRViewMatrix.set(viewerPose.views[0].transform.matrix);
+            latestXRProjMatrix.set(viewerPose.views[0].projectionMatrix);
           }
 
           const vPos = viewerPose.transform.position;
@@ -1673,103 +1644,90 @@
 
           const hits = xrHitTestSource ? frame.getHitTestResults(xrHitTestSource) : [];
 
-          // Find nearest genuine floor surface hit (55cm..4.5m from camera -> stops giant close-up points)
-          let validHit = null;
+          // Accept ONLY genuine upward-facing horizontal floor planes (rejects walls, chairs, tabletops)
           let validHitPos = null;
           for (let i = 0; i < hits.length; i++) {
             const pose = hits[i].getPose(xrRefSpace);
             if (!pose) continue;
             const hp = pose.transform.position;
+            const ho = pose.transform.orientation;
+            const hitNormal = new THREE.Vector3(0, 1, 0).applyQuaternion(new THREE.Quaternion(ho.x, ho.y, ho.z, ho.w));
+            if (hitNormal.y < 0.80) continue;
+
             const pVec = new THREE.Vector3(hp.x, hp.y, hp.z);
             const dist = pVec.distanceTo(viewerPos);
-            if (dist >= 0.55 && dist <= 4.5 && hp.y < viewerPos.y - 0.35 && hp.y > viewerPos.y - 2.4) {
-              validHit = hits[i];
+            if (dist >= 0.40 && dist <= 4.8 && hp.y < viewerPos.y - 0.30 && hp.y > viewerPos.y - 2.4) {
               validHitPos = pVec;
               break;
             }
           }
 
-          // Process any newly dropped pins that matched a real floor hit for individual anchoring
-          if (pendingAnchorRequests.length > 0) {
-            const reqs = pendingAnchorRequests.splice(0, pendingAnchorRequests.length);
-            if (validHit && typeof validHit.createAnchor === 'function') {
-              for (let r = 0; r < reqs.length; r++) {
-                const req = reqs[r];
-                if (validHitPos.distanceTo(req.expectedPos) < 0.45) {
-                  validHit.createAnchor().then((anchor) => {
-                    if (xrSession && boundaryPoints[req.index] && pinMeshes[req.index] === req.pinGroup) {
-                      pinAnchors.push({ anchor, pinGroup: req.pinGroup, index: req.index });
-                      const modeBadge = document.getElementById('arModeBadge');
-                      if (modeBadge) modeBadge.innerText = 'Anchored';
-                    } else if (anchor && anchor.delete) {
-                      try { anchor.delete(); } catch (e) {}
-                    }
-                  }).catch(() => {});
+          let hasDirectFloorHit = false;
+          if (boundaryPoints.length === 0) {
+            if (validHitPos) {
+              if (!hasCalibratedFloor) {
+                fixedFloorY = validHitPos.y;
+                hasCalibratedFloor = true;
+                setReticleFloorLockedVisual(true);
+                const modeBadge = document.getElementById('arModeBadge');
+                if (modeBadge) {
+                  modeBadge.innerText = '6DoF · Locked';
+                  modeBadge.style.background = 'rgba(52, 211, 153, 0.14)';
+                  modeBadge.style.color = '#a7f3d0';
+                  modeBadge.style.borderColor = 'rgba(52, 211, 153, 0.3)';
+                }
+                const inst = document.getElementById('arInstructionText');
+                if (inst) inst.innerText = 'Locate Corner A';
+              } else {
+                const dy = Math.abs(validHitPos.y - fixedFloorY);
+                if (dy > 0.008 && dy < 0.25) {
+                  fixedFloorY = THREE.MathUtils.lerp(fixedFloorY, validHitPos.y, 0.12);
                 }
               }
+              rawTargetPos.set(validHitPos.x, fixedFloorY, validHitPos.z);
+              hasDirectFloorHit = true;
+            } else if (!hasCalibratedFloor && xrHitTestSource && !xrTipShown && (performance.now() - xrScanStartTime > 4000)) {
+              xrTipShown = true;
+              showARToast("Tip: Aim briefly at a tile seam, baseboard, or shoe to lock floor", 3200);
             }
-          }
-
-          // Smoothly update individual anchored pins ONLY on gentle 1.2cm..25cm SLAM corrections
-          if (pinAnchors.length > 0 && boundaryPoints.length > 0) {
-            let anyPinAdjusted = false;
-            const lockedFloorY = boundaryPoints[0].y;
-            for (let i = 0; i < pinAnchors.length; i++) {
-              const entry = pinAnchors[i];
-              if (!entry || !entry.anchor || !entry.pinGroup || !boundaryPoints[entry.index]) continue;
-              if (frame.trackedAnchors && !frame.trackedAnchors.has(entry.anchor)) continue;
-
-              const anchorPose = frame.getPose(entry.anchor.anchorSpace, xrRefSpace);
-              if (!anchorPose) continue;
-
-              const ap = anchorPose.transform.position;
-              const targetVec = new THREE.Vector3(ap.x, lockedFloorY, ap.z);
-              const d = entry.pinGroup.position.distanceTo(targetVec);
-              if (d > 0.012 && d < 0.25) {
-                entry.pinGroup.position.lerp(targetVec, 0.15);
-                entry.pinGroup.updateMatrix();
-                boundaryPoints[entry.index].copy(entry.pinGroup.position);
-                anyPinAdjusted = true;
-              }
+          } else {
+            // Once Corner A is dropped, floor height is PERMANENTLY frozen; keep XZ hit-accurate on same floor plane
+            fixedFloorY = boundaryPoints[0].y;
+            if (validHitPos && Math.abs(validHitPos.y - fixedFloorY) < 0.14) {
+              rawTargetPos.set(validHitPos.x, fixedFloorY, validHitPos.z);
+              hasDirectFloorHit = true;
             }
-            if (anyPinAdjusted) {
-              syncBoundaryShapesWithPins();
-            }
-          }
-
-          // Before Point A is placed, refine floor elevation cleanly when real hit exists
-          let hasDirectFloorHit = false;
-          if (boundaryPoints.length === 0 && validHitPos) {
-            fixedFloorY = hasCalibratedFloor ? THREE.MathUtils.lerp(fixedFloorY, validHitPos.y, 0.25) : validHitPos.y;
-            hasCalibratedFloor = true;
-            rawTargetPos.set(validHitPos.x, fixedFloorY, validHitPos.z);
-            hasDirectFloorHit = true;
           }
 
           if (!hasDirectFloorHit) {
-            // Immediate 6DoF raycast onto frozen floor plane (zero startup delay)
-            if (camDir.y < -0.06) {
-              const t = THREE.MathUtils.clamp((fixedFloorY - viewerPos.y) / camDir.y, 0.55, 4.5);
+            // Smooth 6DoF ray-plane intersection onto current floor plane (retains locked height over plain white tiles)
+            if (camDir.y < -0.08) {
+              const t = THREE.MathUtils.clamp((fixedFloorY - viewerPos.y) / camDir.y, 0.45, 4.5);
               rawTargetPos.copy(viewerPos).addScaledVector(camDir, t);
             } else {
               const flatDir = new THREE.Vector3(camDir.x, 0, camDir.z);
               if (flatDir.lengthSq() > 0.0001) flatDir.normalize();
               else flatDir.set(0, 0, -1);
               rawTargetPos.set(
-                viewerPos.x + flatDir.x * 1.8,
+                viewerPos.x + flatDir.x * 1.6,
                 fixedFloorY,
-                viewerPos.z + flatDir.z * 1.8
+                viewerPos.z + flatDir.z * 1.6
               );
             }
+            rawTargetPos.y = fixedFloorY;
           }
 
           if (!isBoundaryComplete) {
-            const distToTarget = smoothedReticlePos.distanceTo(rawTargetPos);
             if (isFirstReticleFrame) {
               smoothedReticlePos.copy(rawTargetPos);
               isFirstReticleFrame = false;
-            } else if (distToTarget > 0.035) {
-              smoothedReticlePos.lerp(rawTargetPos, 0.18);
+            } else {
+              const horizDist = Math.hypot(rawTargetPos.x - smoothedReticlePos.x, rawTargetPos.z - smoothedReticlePos.z);
+              if (horizDist > 0.012) {
+                const alpha = horizDist > 0.15 ? 0.30 : 0.18;
+                smoothedReticlePos.x = THREE.MathUtils.lerp(smoothedReticlePos.x, rawTargetPos.x, alpha);
+                smoothedReticlePos.z = THREE.MathUtils.lerp(smoothedReticlePos.z, rawTargetPos.z, alpha);
+              }
             }
 
             smoothedReticlePos.y = fixedFloorY;
@@ -1895,9 +1853,16 @@
       if (now - lastActionTime < 280) return; // Debounce rapid multi-triggers
       lastActionTime = now;
 
+      // Require verified real floor surface lock before placing Corner A in WebXR hit-test mode
+      if (xrSession && xrHitTestSource && boundaryPoints.length === 0 && !hasCalibratedFloor) {
+        showARToast("Scan the floor slowly until the ring turns green", 2000);
+        if (navigator.vibrate) navigator.vibrate([30, 30, 30]);
+        return;
+      }
+
       const currentPos = customPos ? customPos.clone() : smoothedReticlePos.clone();
 
-      // Freeze floor elevation immediately at the moment Point A is obtained
+      // Freeze floor elevation permanently at Corner A's calibrated floor height
       if (boundaryPoints.length > 0) {
         currentPos.y = boundaryPoints[0].y;
       } else {
@@ -1919,12 +1884,7 @@
       boundaryPoints.push(currentPos);
       const idx = boundaryPoints.length - 1;
 
-      const pinGroup = createPermanentWorldPin(currentPos, pointLabels[idx]);
-
-      // Queue individual surface anchor request on next active XRFrame for this pin only
-      if (xrSession && xrHitTestSource) {
-        pendingAnchorRequests.push({ index: idx, pinGroup, expectedPos: currentPos.clone() });
-      }
+      createPermanentWorldPin(currentPos, pointLabels[idx]);
 
       if (navigator.vibrate) navigator.vibrate(45);
       document.getElementById('btnArReset').style.display = 'inline-flex';
@@ -2109,6 +2069,11 @@
     threeCanvas.addEventListener('click', (e) => {
       if (isBoundaryComplete) return;
 
+      if (xrSession && xrHitTestSource && boundaryPoints.length === 0 && !hasCalibratedFloor) {
+        triggerARPointAction();
+        return;
+      }
+
       const rect = threeCanvas.getBoundingClientRect();
       const ndcX = ((e.clientX - rect.left) / rect.width) * 2 - 1;
       const ndcY = -((e.clientY - rect.top) / rect.height) * 2 + 1;
@@ -2129,11 +2094,13 @@
         return;
       }
 
-      const floorPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -fixedFloorY);
+      const activeFloorY = (boundaryPoints.length > 0) ? boundaryPoints[0].y : fixedFloorY;
+      const floorPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -activeFloorY);
       const tapHit = new THREE.Vector3();
       const hitFound = raycaster.ray.intersectPlane(floorPlane, tapHit);
       const tapDist = hitFound ? tapHit.distanceTo(raycaster.ray.origin) : 0;
-      if (hitFound && tapDist >= 0.45 && tapDist <= 4.5) {
+      if (hitFound && tapDist >= 0.40 && tapDist <= 4.0) {
+        tapHit.y = activeFloorY;
         smoothedReticlePos.copy(tapHit);
         triggerARPointAction(tapHit);
       } else {
@@ -2302,7 +2269,8 @@
 
       const dx = boundaryPoints[1].x - boundaryPoints[0].x;
       const dz = boundaryPoints[1].z - boundaryPoints[0].z;
-      let rotationAngle = Math.atan2(dx, dz);
+      // Align local +X (furniture width) parallel to edge A -> B
+      let rotationAngle = Math.atan2(-dz, dx);
       if (item.rotated) rotationAngle += Math.PI / 2;
 
       // World-locked furniture container directly in scene3D
@@ -2323,6 +2291,7 @@
 
         gltfLoader.load(item.model_url, (gltf) => {
           modelCache[item.model_url] = gltf.scene;
+          if (currentSpawnedModel !== container) return;
           container.remove(placeholder);
           attachNormalizedModel(container, gltf.scene.clone(), item);
         }, undefined, (err) => {
@@ -2331,63 +2300,124 @@
       }
     }
 
-    // Auto-Centering and Metric Rescaling for raw GLB files
+    // Compute bounding box strictly across real geometry meshes (ignores stray lights/cameras/empties)
+    function computeGeometryBox(root) {
+      root.updateMatrixWorld(true);
+      const box = new THREE.Box3();
+      const meshBox = new THREE.Box3();
+      let foundMesh = false;
+      root.traverse((child) => {
+        if (child.isMesh && child.geometry) {
+          child.geometry.computeBoundingBox();
+          if (child.geometry.boundingBox) {
+            meshBox.copy(child.geometry.boundingBox).applyMatrix4(child.matrixWorld);
+            box.union(meshBox);
+            foundMesh = true;
+          }
+        }
+      });
+      if (!foundMesh) box.setFromObject(root);
+      return box;
+    }
+
+    // Auto-Centering, Uniform Metric Rescaling (zero distortion), and Exact Floor Grounding
     function attachNormalizedModel(parentGroup, rawMesh, item) {
-      const box = new THREE.Box3().setFromObject(rawMesh);
-      const rawSize = box.getSize(new THREE.Vector3());
-      const rawCenter = box.getCenter(new THREE.Vector3());
+      rawMesh.position.set(0, 0, 0);
+      rawMesh.rotation.set(0, 0, 0);
+      rawMesh.scale.set(1, 1, 1);
 
-      // 1. Center at origin and place base precisely on floor Y=0
-      rawMesh.position.x = -rawCenter.x;
-      rawMesh.position.y = -box.min.y;
-      rawMesh.position.z = -rawCenter.z;
-
-      // 2. Compute exact scale factors to match real-world centimeters
       const targetW = item.width_cm / 100;
       const targetH = item.height_cm / 100;
       const targetD = item.depth_cm / 100;
 
-      const scaleX = targetW / Math.max(0.0001, rawSize.x);
-      const scaleY = targetH / Math.max(0.0001, rawSize.y);
-      const scaleZ = targetD / Math.max(0.0001, rawSize.z);
+      let box = computeGeometryBox(rawMesh);
+      let rawSize = box.getSize(new THREE.Vector3());
+
+      // Auto-orient GLB if its width/depth axes are exported rotated 90 deg from catalog spec
+      const glbWiderOnZ = rawSize.z > rawSize.x * 1.15;
+      const specWiderOnX = targetW > targetD * 1.15;
+      const glbWiderOnX = rawSize.x > rawSize.z * 1.15;
+      const specWiderOnZ = targetD > targetW * 1.15;
+      if ((glbWiderOnZ && specWiderOnX) || (glbWiderOnX && specWiderOnZ)) {
+        rawMesh.rotation.y = Math.PI / 2;
+        box = computeGeometryBox(rawMesh);
+        rawSize = box.getSize(new THREE.Vector3());
+      }
+
+      const rawCenter = box.getCenter(new THREE.Vector3());
+      rawMesh.position.set(-rawCenter.x, -box.min.y, -rawCenter.z);
+
+      // Uniform scale keeps 1:1 natural 3D proportions without squashing/stretching
+      const scaleW = targetW / Math.max(0.0001, rawSize.x);
+      const scaleD = targetD / Math.max(0.0001, rawSize.z);
+      let uniformScale = Math.min(scaleW, scaleD);
+      const maxHeightScale = (targetH * 1.25) / Math.max(0.0001, rawSize.y);
+      if (uniformScale > maxHeightScale) {
+        uniformScale = maxHeightScale;
+      }
 
       const wrapper = new THREE.Group();
       wrapper.add(rawMesh);
-      wrapper.scale.set(scaleX, scaleY, scaleZ);
-
+      wrapper.scale.setScalar(uniformScale);
       parentGroup.add(wrapper);
+
+      // Verify post-scale floor contact strictly at local Y = 0
+      const finalBox = computeGeometryBox(wrapper);
+      if (Number.isFinite(finalBox.min.y)) {
+        wrapper.position.y -= (finalBox.min.y - parentGroup.position.y);
+      }
     }
 
-    // Procedural Fallback Builder (Calibrated 1:1 scale)
+    // Procedural Fallback Builder (Calibrated 1:1 scale, grounded flush on Y=0 with legs)
     function createProcedural3DFurniture(item) {
       const group = new THREE.Group();
       const wM = item.width_cm / 100;
       const dM = item.depth_cm / 100;
       const hM = item.height_cm / 100;
 
-      const mat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.5 });
+      const mat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.55 });
+      const legMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.4, metalness: 0.35 });
+
+      const addCornerLegs = (lx, lz, legHeight, legRadius) => {
+        const legGeom = new THREE.CylinderGeometry(legRadius, legRadius * 0.85, legHeight, 12);
+        [[-lx, -lz], [lx, -lz], [-lx, lz], [lx, lz]].forEach(([px, pz]) => {
+          const leg = new THREE.Mesh(legGeom, legMat);
+          leg.position.set(px, legHeight / 2, pz);
+          group.add(leg);
+        });
+      };
 
       if (item.category === "sofa") {
-        const base = new THREE.Mesh(new THREE.BoxGeometry(wM, hM * 0.45, dM), mat);
-        base.position.y = hM * 0.35;
+        const legH = Math.min(0.14, hM * 0.18);
+        addCornerLegs(wM * 0.44, dM * 0.40, legH, 0.025);
+        const seatH = hM * 0.38;
+        const base = new THREE.Mesh(new THREE.BoxGeometry(wM, seatH, dM), mat);
+        base.position.y = legH + seatH / 2;
         group.add(base);
 
-        const back = new THREE.Mesh(new THREE.BoxGeometry(wM, hM * 0.55, dM * 0.25), mat);
-        back.position.set(0, hM * 0.65, -dM * 0.35);
+        const backH = hM - (legH + seatH * 0.4);
+        const back = new THREE.Mesh(new THREE.BoxGeometry(wM, backH, dM * 0.24), mat);
+        back.position.set(0, legH + seatH * 0.4 + backH / 2, -dM * 0.38);
         group.add(back);
       } 
       else if (item.category === "chair") {
-        const seat = new THREE.Mesh(new THREE.BoxGeometry(wM, hM * 0.1, dM), mat);
-        seat.position.y = hM * 0.48;
+        const seatY = hM * 0.46;
+        addCornerLegs(wM * 0.38, dM * 0.38, seatY, 0.018);
+        const seat = new THREE.Mesh(new THREE.BoxGeometry(wM, 0.06, dM), mat);
+        seat.position.y = seatY;
         group.add(seat);
 
-        const back = new THREE.Mesh(new THREE.BoxGeometry(wM * 0.9, hM * 0.5, dM * 0.15), mat);
-        back.position.set(0, hM * 0.72, -dM * 0.4);
+        const backH = hM - seatY;
+        const back = new THREE.Mesh(new THREE.BoxGeometry(wM * 0.9, backH, dM * 0.14), mat);
+        back.position.set(0, seatY + backH / 2, -dM * 0.42);
         group.add(back);
       } 
       else if (item.category === "desk") {
-        const top = new THREE.Mesh(new THREE.BoxGeometry(wM, 0.04, dM), mat);
-        top.position.y = hM;
+        const topThick = 0.04;
+        const legH = hM - topThick;
+        addCornerLegs(wM * 0.45, dM * 0.42, legH, 0.024);
+        const top = new THREE.Mesh(new THREE.BoxGeometry(wM, topThick, dM), mat);
+        top.position.y = hM - topThick / 2;
         group.add(top);
       }
 
@@ -2410,18 +2440,21 @@
       isFirstReticleFrame = true;
       hasCalibratedFloor = false;
       fixedFloorY = xrSession ? defaultFloorY : 0.0;
-      pendingAnchorRequests = [];
-
-      while (pinAnchors.length > 0) {
-        const entry = pinAnchors.pop();
-        if (entry && entry.anchor && entry.anchor.delete) {
-          try { entry.anchor.delete(); } catch (e) {}
-        }
-      }
+      xrScanStartTime = performance.now();
+      xrTipShown = false;
 
       if (xrSession) {
+        const waitingFloorLock = !!xrHitTestSource;
+        setReticleFloorLockedVisual(!waitingFloorLock);
         const modeBadge = document.getElementById('arModeBadge');
-        if (modeBadge) modeBadge.innerText = '6DoF';
+        if (modeBadge) {
+          modeBadge.innerText = waitingFloorLock ? '6DoF · Scan' : '6DoF';
+          modeBadge.style.background = waitingFloorLock ? 'rgba(251, 191, 36, 0.16)' : 'rgba(52, 211, 153, 0.14)';
+          modeBadge.style.color = waitingFloorLock ? '#fde68a' : '#a7f3d0';
+          modeBadge.style.borderColor = waitingFloorLock ? 'rgba(251, 191, 36, 0.35)' : 'rgba(52, 211, 153, 0.3)';
+        }
+      } else {
+        setReticleFloorLockedVisual(true);
       }
 
       if (liveRibbonMesh) liveRibbonMesh.visible = false;
@@ -2449,7 +2482,9 @@
       document.getElementById('snapFilterCarousel').style.display = 'none';
       document.getElementById('arLiveDim').style.display = 'none';
       document.getElementById('btnArReset').style.display = 'none';
-      document.getElementById('arInstructionText').innerText = "Locate Corner A";
+      document.getElementById('arInstructionText').innerText = (xrSession && xrHitTestSource)
+        ? "Scanning floor… aim down & move slowly"
+        : "Locate Corner A";
     };
 
     window.addEventListener('resize', () => {
@@ -2462,14 +2497,10 @@
 
     window.closeARMeasureExperience = function() {
       window.removeEventListener('deviceorientation', handleFallbackDeviceOrientation);
-      while (pinAnchors.length > 0) {
-        const entry = pinAnchors.pop();
-        if (entry && entry.anchor && entry.anchor.delete) {
-          try { entry.anchor.delete(); } catch (e) {}
-        }
-      }
-      pendingAnchorRequests = [];
       xrHitTestSource = null;
+      xrRefSpace = null;
+      latestXRViewMatrix = null;
+      latestXRProjMatrix = null;
       if (renderer3D) {
         renderer3D.setAnimationLoop(null);
       }
