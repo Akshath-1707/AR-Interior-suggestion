@@ -1985,21 +1985,20 @@
       return pinGroup;
     }
 
-    // Architectural grid surface texture so the highlighted region unmistakably looks like a steady locked surface mat
-    let cachedSurfaceGridTexture = null;
-    function getSurfaceGridTexture() {
-      if (cachedSurfaceGridTexture) return cachedSurfaceGridTexture;
+    // Architectural grid surface texture (Emerald Green = Fits, Crimson Red = Too Big / Exceeds Region)
+    const cachedSurfaceGridTextures = { green: null, red: null };
+    function getSurfaceGridTexture(isError = false) {
+      const key = isError ? 'red' : 'green';
+      if (cachedSurfaceGridTextures[key]) return cachedSurfaceGridTextures[key];
       const canvas = document.createElement('canvas');
       canvas.width = 512;
       canvas.height = 512;
       const ctx = canvas.getContext('2d');
 
-      // Rich subtle emerald architectural mat base
-      ctx.fillStyle = 'rgba(16, 185, 129, 0.26)';
+      ctx.fillStyle = isError ? 'rgba(239, 68, 68, 0.30)' : 'rgba(16, 185, 129, 0.26)';
       ctx.fillRect(0, 0, 512, 512);
 
-      // Clean surface grid lines (creates instant surface depth & perspective cues on plain tiles)
-      ctx.strokeStyle = 'rgba(167, 243, 208, 0.42)';
+      ctx.strokeStyle = isError ? 'rgba(254, 202, 202, 0.45)' : 'rgba(167, 243, 208, 0.42)';
       ctx.lineWidth = 2;
       const step = 64;
       for (let p = step; p < 512; p += step) {
@@ -2007,15 +2006,29 @@
         ctx.beginPath(); ctx.moveTo(0, p); ctx.lineTo(512, p); ctx.stroke();
       }
 
-      // Crisp inner surface perimeter frame
-      ctx.strokeStyle = 'rgba(52, 211, 153, 0.88)';
+      ctx.strokeStyle = isError ? 'rgba(248, 113, 113, 0.95)' : 'rgba(52, 211, 153, 0.88)';
       ctx.lineWidth = 10;
       ctx.strokeRect(5, 5, 502, 502);
 
       const tex = new THREE.CanvasTexture(canvas);
       tex.anisotropy = 4;
-      cachedSurfaceGridTexture = tex;
+      cachedSurfaceGridTextures[key] = tex;
       return tex;
+    }
+
+    function setSurfaceFitVisualState(isFits) {
+      if (floorPolygonMesh && floorPolygonMesh.material) {
+        floorPolygonMesh.material.map = getSurfaceGridTexture(!isFits);
+        floorPolygonMesh.material.needsUpdate = true;
+      }
+      if (lockedPerimeterMesh) {
+        const col = isFits ? 0x34d399 : 0xef4444;
+        lockedPerimeterMesh.traverse((child) => {
+          if (child.isMesh && child.material) {
+            child.material.color.setHex(col);
+          }
+        });
+      }
     }
 
     // Ensure 4 tapped points always form a non-crossing surface quad (handles accidental Z-order taps)
@@ -2345,10 +2358,27 @@
       const effW = (!directFit && rotatedFit) ? item.depth_cm : item.width_cm;
       const effD = (!directFit && rotatedFit) ? item.width_cm : item.depth_cm;
       const clearance = Math.round(((measuredWidthCm - effW) + (measuredDepthCm - effD)) / 2);
-      
-      document.getElementById('tbFurnitureSub').innerText = isFits 
-        ? `${item.width_cm} × ${item.depth_cm} cm  ·  ${clearance} cm clearance  ·  Swipe to rotate`
-        : `${item.width_cm} × ${item.depth_cm} cm  ·  Fitted to region  ·  Swipe to rotate`;
+
+      setSurfaceFitVisualState(isFits);
+
+      const instEl = document.getElementById('arInstructionText');
+      const dimBadge = document.getElementById('arLiveDim');
+      if (isFits) {
+        if (instEl) instEl.innerHTML = `Surface Locked · <b style="color:#a7f3d0">${measuredWidthCm} × ${measuredDepthCm} cm</b>`;
+        if (dimBadge) {
+          dimBadge.style.borderColor = 'rgba(110, 231, 183, 0.45)';
+          dimBadge.style.color = '#f8fafc';
+        }
+        document.getElementById('tbFurnitureSub').innerText = `${item.width_cm} × ${item.depth_cm} cm  ·  ${clearance} cm clearance  ·  Swipe to rotate`;
+      } else {
+        if (instEl) instEl.innerHTML = `<span style="color:#fca5a5">Too Big for Space</span> · <b style="color:#f8fafc">${measuredWidthCm} × ${measuredDepthCm} cm</b>`;
+        if (dimBadge) {
+          dimBadge.style.borderColor = 'rgba(239, 68, 68, 0.78)';
+          dimBadge.style.color = '#fecaca';
+        }
+        document.getElementById('tbFurnitureSub').innerText = `${item.width_cm} × ${item.depth_cm} cm  ·  Too big for region  ·  Swipe to rotate`;
+        showARToast(`Too big! Needs ${item.width_cm} × ${item.depth_cm} cm`, 2200);
+      }
 
       spawn3DFurnitureInBoundary({ ...item, rotated: (!directFit && rotatedFit) });
 
@@ -2416,45 +2446,28 @@
       let rotationAngle = Math.atan2(-dz, dx);
       if (item.rotated) rotationAngle += Math.PI / 2;
 
-      // Measure actual highlighted polygon safe footprint in meters so object always stays inside
-      const polyW = Math.max(0.25, Math.min(boundaryPoints[0].distanceTo(boundaryPoints[1]), boundaryPoints[2].distanceTo(boundaryPoints[3])));
-      const polyD = Math.max(0.25, Math.min(boundaryPoints[1].distanceTo(boundaryPoints[2]), boundaryPoints[3].distanceTo(boundaryPoints[0])));
-      const availLocalW = (item.rotated ? polyD : polyW) * 0.84;
-      const availLocalD = (item.rotated ? polyW : polyD) * 0.84;
-
-      const rawW = item.width_cm / 100;
-      const rawD = item.depth_cm / 100;
-      const fitRatio = Math.min(1.0, availLocalW / Math.max(0.05, rawW), availLocalD / Math.max(0.05, rawD));
-
-      const fittedItem = {
-        ...item,
-        width_cm: item.width_cm * fitRatio,
-        depth_cm: item.depth_cm * fitRatio,
-        height_cm: item.height_cm * fitRatio
-      };
-
-      // World-locked furniture container resting directly on the highlighted floor plane
+      // Spawn at true original 1:1 catalog scale (never shrink oversized items; red plane flags mismatch)
       const container = new THREE.Group();
       container.position.set(centerX, floorY, centerZ);
       container.rotation.y = rotationAngle;
       container.userData = { id: item.id, name: item.name };
-      container.add(createContactShadowPad(fittedItem.width_cm / 100, fittedItem.depth_cm / 100));
+      container.add(createContactShadowPad(item.width_cm / 100, item.depth_cm / 100));
 
       currentSpawnedModel = container;
       scene3D.add(currentSpawnedModel);
 
       // Check if GLB is cached
       if (modelCache[item.model_url]) {
-        attachNormalizedModel(container, modelCache[item.model_url].clone(), fittedItem);
+        attachNormalizedModel(container, modelCache[item.model_url].clone(), item);
       } else {
-        const placeholder = createProcedural3DFurniture(fittedItem);
+        const placeholder = createProcedural3DFurniture(item);
         container.add(placeholder);
 
         gltfLoader.load(item.model_url, (gltf) => {
           modelCache[item.model_url] = gltf.scene;
           if (currentSpawnedModel !== container) return;
           container.remove(placeholder);
-          attachNormalizedModel(container, gltf.scene.clone(), fittedItem);
+          attachNormalizedModel(container, gltf.scene.clone(), item);
         }, undefined, (err) => {
           console.warn("Retaining calibrated proxy for:", item.name);
         });
@@ -2481,7 +2494,7 @@
       return box;
     }
 
-    // Auto-Centering, Uniform Metric Rescaling (zero distortion), and Exact Local Y=0 Floor Grounding
+    // Auto-Centering, Strict 1:1 Original Metric Rescaling, and Exact Local Y=0 Floor Grounding
     function attachNormalizedModel(parentGroup, rawMesh, item) {
       rawMesh.position.set(0, 0, 0);
       rawMesh.rotation.set(0, 0, 0);
@@ -2508,20 +2521,17 @@
       const rawCenter = box.getCenter(new THREE.Vector3());
       rawMesh.position.set(-rawCenter.x, -box.min.y, -rawCenter.z);
 
-      // Uniform scale keeps 1:1 natural 3D proportions without squashing/stretching
+      // Strict uniform 1:1 scale capped to exact catalog W/D/H so chair & other items are never oversized
       const scaleW = targetW / Math.max(0.0001, rawSize.x);
       const scaleD = targetD / Math.max(0.0001, rawSize.z);
-      let uniformScale = Math.min(scaleW, scaleD);
-      const maxHeightScale = (targetH * 1.15) / Math.max(0.0001, rawSize.y);
-      if (uniformScale > maxHeightScale) {
-        uniformScale = maxHeightScale;
-      }
+      const scaleH = (targetH * 0.90) / Math.max(0.0001, rawSize.y);
+      const uniformScale = Math.min(scaleW, scaleD, scaleH);
 
       const wrapper = new THREE.Group();
       wrapper.add(rawMesh);
       wrapper.scale.setScalar(uniformScale);
 
-      // Center X/Z and ground Y=0 in wrapper local space BEFORE attaching to parentGroup (avoids parent matrixWorld lag)
+      // Center X/Z and ground Y=0 in wrapper local space BEFORE attaching to parentGroup
       const localBox = computeGeometryBox(wrapper);
       if (Number.isFinite(localBox.min.y)) {
         const localCenter = localBox.getCenter(new THREE.Vector3());
@@ -2644,7 +2654,9 @@
       document.getElementById('arShutterContainer').style.display = 'flex';
       document.getElementById('arFurnitureToolbar').style.display = 'none';
       document.getElementById('snapFilterCarousel').style.display = 'none';
-      document.getElementById('arLiveDim').style.display = 'none';
+      const dimResetEl = document.getElementById('arLiveDim');
+      dimResetEl.style.display = 'none';
+      dimResetEl.style.color = '#f8fafc';
       document.getElementById('btnArReset').style.display = 'none';
       document.getElementById('arInstructionText').innerText = (xrSession && xrHitTestSource)
         ? "Scanning floor… aim down & move slowly"
