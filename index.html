@@ -1269,7 +1269,6 @@
     let mediaCameraStream = null;
 
     let scene3D, camera3D, renderer3D;
-    let worldMeasurementRoot = null;
     let reticle3D = null;
     let reticlePulseRing = null;
 
@@ -1282,12 +1281,11 @@
     const rawTargetPos = new THREE.Vector3(0, -1.25, -1.2);
     const smoothedReticlePos = new THREE.Vector3(0, -1.25, -1.2);
 
-    // Latest XR view matrices & surface anchor state
+    // Latest XR view matrices & individual per-pin surface anchor state
     let latestXRViewMatrix = null;
     let latestXRProjMatrix = null;
-    let masterWorldAnchor = null;
-    let anchorBaseRefPos = null;
-    let pendingSurfaceAnchorTap = false;
+    let pinAnchors = [];
+    let pendingAnchorRequests = [];
 
     // Boundary points & visual 3D geometries
     let boundaryPoints = [];
@@ -1386,13 +1384,13 @@
         try {
           xrSession = await navigator.xr.requestSession('immersive-ar', {
             requiredFeatures: ['hit-test', 'dom-overlay'],
-            optionalFeatures: ['local-floor', 'anchors'],
+            optionalFeatures: ['anchors'],
             domOverlay: { root: arContainer }
           });
         } catch (reqErr) {
           xrSession = await navigator.xr.requestSession('immersive-ar', {
             requiredFeatures: ['dom-overlay'],
-            optionalFeatures: ['hit-test', 'local-floor', 'anchors'],
+            optionalFeatures: ['hit-test', 'anchors'],
             domOverlay: { root: arContainer }
           });
         }
@@ -1401,17 +1399,10 @@
 
         xrSession.addEventListener('end', closeARMeasureExperience);
 
-        // Prefer 'local-floor' (gravity-aligned Y=0 floor) just like Amazon/Flipkart/Three.js AR,
-        // automatically falling back to 'local' if browser doesn't support 'local-floor'.
-        defaultFloorY = 0.0;
-        renderer3D.xr.setReferenceSpaceType('local-floor');
-        try {
-          await renderer3D.xr.setSession(xrSession);
-        } catch (spaceErr) {
-          defaultFloorY = -1.25;
-          renderer3D.xr.setReferenceSpaceType('local');
-          await renderer3D.xr.setSession(xrSession);
-        }
+        // Use stable 'local' reference space (never teleports global floor origin mid-session on Point 4)
+        defaultFloorY = -1.25;
+        renderer3D.xr.setReferenceSpaceType('local');
+        await renderer3D.xr.setSession(xrSession);
 
         // Use the EXACT same reference space as Three.js renderer to prevent coordinate drift
         xrRefSpace = renderer3D.xr.getReferenceSpace();
@@ -1477,8 +1468,6 @@
 
     function initThreeARScene(isWebXR) {
       scene3D = new THREE.Scene();
-      worldMeasurementRoot = new THREE.Group();
-      scene3D.add(worldMeasurementRoot);
 
       camera3D = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.01, 50);
 
@@ -1541,7 +1530,7 @@
       reticle3D.visible = true;
       scene3D.add(reticle3D);
 
-      // Pre-allocate persistent Ribbon Measuring Tape Geometry inside anchored root
+      // Pre-allocate persistent Ribbon Measuring Tape Geometry directly in world scene
       liveRibbonGeom = new THREE.BufferGeometry();
       const posBuffer = new Float32Array(12); // 4 vertices * 3 coords
       const indexArray = new Uint16Array([0, 1, 2, 1, 3, 2]);
@@ -1558,13 +1547,48 @@
       liveRibbonMesh.frustumCulled = false;
       liveRibbonMesh.renderOrder = 10;
       liveRibbonMesh.visible = false;
-      worldMeasurementRoot.add(liveRibbonMesh);
+      scene3D.add(liveRibbonMesh);
+    }
+
+    // Smoothly keep lines, polygon, and furniture aligned if an individual pin anchor gently relocalizes
+    function syncBoundaryShapesWithPins() {
+      if (lockedPerimeterMesh && boundaryPoints.length >= 2) {
+        const y = boundaryPoints[0].y + 0.004;
+        const pts = boundaryPoints.map(p => new THREE.Vector3(p.x, y, p.z));
+        if (boundaryPoints.length === 4) {
+          pts.push(new THREE.Vector3(boundaryPoints[0].x, y, boundaryPoints[0].z));
+        }
+        const posAttr = lockedPerimeterMesh.geometry.attributes.position;
+        if (posAttr && posAttr.count === pts.length) {
+          for (let i = 0; i < pts.length; i++) {
+            posAttr.setXYZ(i, pts[i].x, pts[i].y, pts[i].z);
+          }
+          posAttr.needsUpdate = true;
+          lockedPerimeterMesh.geometry.computeBoundingSphere();
+        }
+      }
+      if (floorPolygonMesh && boundaryPoints.length === 4) {
+        const elevatedY = boundaryPoints[0].y + 0.003;
+        const arr = floorPolygonMesh.geometry.attributes.position.array;
+        for (let i = 0; i < 4; i++) {
+          arr[i * 3] = boundaryPoints[i].x;
+          arr[i * 3 + 1] = elevatedY;
+          arr[i * 3 + 2] = boundaryPoints[i].z;
+        }
+        floorPolygonMesh.geometry.attributes.position.needsUpdate = true;
+        floorPolygonMesh.geometry.computeBoundingSphere();
+      }
+      if (currentSpawnedModel && boundaryPoints.length === 4) {
+        const cx = (boundaryPoints[0].x + boundaryPoints[1].x + boundaryPoints[2].x + boundaryPoints[3].x) / 4;
+        const cz = (boundaryPoints[0].z + boundaryPoints[1].z + boundaryPoints[2].z + boundaryPoints[3].z) / 4;
+        currentSpawnedModel.position.set(cx, boundaryPoints[0].y, cz);
+      }
     }
 
     // ====================================================
-    // AMAZON / FLIPKART / MODEL-VIEWER STYLE WEBXR AR FRAME
-    // Uses 'local-floor' + distance-guarded hit-test + trackable hit.createAnchor()
-    // with an 8mm anti-shake dead-zone so pins never drift OR vibrate.
+    // STABLE 'local' SPACE + INDIVIDUAL PIN SURFACE ANCHORS
+    // No shared volatile root -> Point 4 never jumps the whole square!
+    // Outliers >25cm ignored, micro-shakes <1.2cm ignored, 15% smooth lerp.
     // ====================================================
     function renderWebXRPointFrame(timestamp, frame) {
       if (frame && xrRefSpace) {
@@ -1601,39 +1625,51 @@
             }
           }
 
-          // Create true hardware surface anchor from XRHitTestResult ONLY (never mid-air free anchor)
-          if (pendingSurfaceAnchorTap && !masterWorldAnchor && boundaryPoints.length > 0) {
-            pendingSurfaceAnchorTap = false;
+          // Process any newly dropped pins that matched a real floor hit for individual anchoring
+          if (pendingAnchorRequests.length > 0) {
+            const reqs = pendingAnchorRequests.splice(0, pendingAnchorRequests.length);
             if (validHit && typeof validHit.createAnchor === 'function') {
-              anchorBaseRefPos = validHitPos.clone();
-              validHit.createAnchor().then((anchor) => {
-                if (boundaryPoints.length > 0 && xrSession && !masterWorldAnchor) {
-                  masterWorldAnchor = anchor;
-                  const modeBadge = document.getElementById('arModeBadge');
-                  if (modeBadge) modeBadge.innerText = '🟢 6DoF • Anchored';
-                } else if (anchor && anchor.delete) {
-                  try { anchor.delete(); } catch (e) {}
+              for (let r = 0; r < reqs.length; r++) {
+                const req = reqs[r];
+                if (validHitPos.distanceTo(req.expectedPos) < 0.45) {
+                  validHit.createAnchor().then((anchor) => {
+                    if (xrSession && boundaryPoints[req.index] && pinMeshes[req.index] === req.pinGroup) {
+                      pinAnchors.push({ anchor, pinGroup: req.pinGroup, index: req.index });
+                      const modeBadge = document.getElementById('arModeBadge');
+                      if (modeBadge) modeBadge.innerText = '🟢 6DoF • Anchored';
+                    } else if (anchor && anchor.delete) {
+                      try { anchor.delete(); } catch (e) {}
+                    }
+                  }).catch(() => {});
                 }
-              }).catch(() => {});
+              }
             }
           }
 
-          // Update anchored world root ONLY on genuine >8mm ARCore surface relocalization (zero shake)
-          if (masterWorldAnchor && anchorBaseRefPos && worldMeasurementRoot) {
-            const isTracked = !frame.trackedAnchors || frame.trackedAnchors.has(masterWorldAnchor);
-            if (isTracked) {
-              const anchorPose = frame.getPose(masterWorldAnchor.anchorSpace, xrRefSpace);
-              if (anchorPose) {
-                const ap = anchorPose.transform.position;
-                const nextOffset = new THREE.Vector3(
-                  ap.x - anchorBaseRefPos.x,
-                  ap.y - anchorBaseRefPos.y,
-                  ap.z - anchorBaseRefPos.z
-                );
-                if (nextOffset.distanceTo(worldMeasurementRoot.position) > 0.008) {
-                  worldMeasurementRoot.position.copy(nextOffset);
-                }
+          // Smoothly update individual anchored pins ONLY on gentle 1.2cm..25cm SLAM corrections
+          if (pinAnchors.length > 0 && boundaryPoints.length > 0) {
+            let anyPinAdjusted = false;
+            const lockedFloorY = boundaryPoints[0].y;
+            for (let i = 0; i < pinAnchors.length; i++) {
+              const entry = pinAnchors[i];
+              if (!entry || !entry.anchor || !entry.pinGroup || !boundaryPoints[entry.index]) continue;
+              if (frame.trackedAnchors && !frame.trackedAnchors.has(entry.anchor)) continue;
+
+              const anchorPose = frame.getPose(entry.anchor.anchorSpace, xrRefSpace);
+              if (!anchorPose) continue;
+
+              const ap = anchorPose.transform.position;
+              const targetVec = new THREE.Vector3(ap.x, lockedFloorY, ap.z);
+              const d = entry.pinGroup.position.distanceTo(targetVec);
+              if (d > 0.012 && d < 0.25) {
+                entry.pinGroup.position.lerp(targetVec, 0.15);
+                entry.pinGroup.updateMatrix();
+                boundaryPoints[entry.index].copy(entry.pinGroup.position);
+                anyPinAdjusted = true;
               }
+            }
+            if (anyPinAdjusted) {
+              syncBoundaryShapesWithPins();
             }
           }
 
@@ -1646,12 +1682,10 @@
             hasDirectFloorHit = true;
           }
 
-          const activeFloorWorldY = fixedFloorY + (worldMeasurementRoot ? worldMeasurementRoot.position.y : 0);
-
           if (!hasDirectFloorHit) {
-            // Immediate 6DoF raycast onto floor plane (zero startup delay)
+            // Immediate 6DoF raycast onto frozen floor plane (zero startup delay)
             if (camDir.y < -0.06) {
-              const t = THREE.MathUtils.clamp((activeFloorWorldY - viewerPos.y) / camDir.y, 0.55, 4.5);
+              const t = THREE.MathUtils.clamp((fixedFloorY - viewerPos.y) / camDir.y, 0.55, 4.5);
               rawTargetPos.copy(viewerPos).addScaledVector(camDir, t);
             } else {
               const flatDir = new THREE.Vector3(camDir.x, 0, camDir.z);
@@ -1659,7 +1693,7 @@
               else flatDir.set(0, 0, -1);
               rawTargetPos.set(
                 viewerPos.x + flatDir.x * 1.8,
-                activeFloorWorldY,
+                fixedFloorY,
                 viewerPos.z + flatDir.z * 1.8
               );
             }
@@ -1674,7 +1708,7 @@
               smoothedReticlePos.lerp(rawTargetPos, 0.18);
             }
 
-            smoothedReticlePos.y = activeFloorWorldY;
+            smoothedReticlePos.y = fixedFloorY;
             reticle3D.position.copy(smoothedReticlePos);
             reticle3D.visible = true;
           } else {
@@ -1683,12 +1717,7 @@
 
           if (boundaryPoints.length > 0 && boundaryPoints.length < 4 && !isBoundaryComplete) {
             const lastLockedPt = boundaryPoints[boundaryPoints.length - 1];
-            const localReticle = smoothedReticlePos.clone();
-            if (worldMeasurementRoot) {
-              worldMeasurementRoot.updateMatrixWorld();
-              worldMeasurementRoot.worldToLocal(localReticle);
-            }
-            updateLiveStretchingRibbon(lastLockedPt, localReticle);
+            updateLiveStretchingRibbon(lastLockedPt, smoothedReticlePos);
           } else {
             if (liveRibbonMesh) liveRibbonMesh.visible = false;
           }
@@ -1736,12 +1765,7 @@
       }
 
       if (boundaryPoints.length > 0 && boundaryPoints.length < 4 && !isBoundaryComplete) {
-        const localReticle = smoothedReticlePos.clone();
-        if (worldMeasurementRoot) {
-          worldMeasurementRoot.updateMatrixWorld();
-          worldMeasurementRoot.worldToLocal(localReticle);
-        }
-        updateLiveStretchingRibbon(boundaryPoints[boundaryPoints.length - 1], localReticle);
+        updateLiveStretchingRibbon(boundaryPoints[boundaryPoints.length - 1], smoothedReticlePos);
       } else {
         if (liveRibbonMesh) liveRibbonMesh.visible = false;
       }
@@ -1807,29 +1831,20 @@
       if (now - lastActionTime < 280) return; // Debounce rapid multi-triggers
       lastActionTime = now;
 
-      const activeFloorWorldY = fixedFloorY + (worldMeasurementRoot ? worldMeasurementRoot.position.y : 0);
       const currentPos = customPos ? customPos.clone() : smoothedReticlePos.clone();
-
-      // Convert world position into anchored root coordinate frame
-      let localPos = currentPos.clone();
-      if (worldMeasurementRoot) {
-        worldMeasurementRoot.updateMatrixWorld();
-        worldMeasurementRoot.worldToLocal(localPos);
-      }
 
       // Freeze floor elevation immediately at the moment Point A is obtained
       if (boundaryPoints.length > 0) {
-        localPos.y = boundaryPoints[0].y;
+        currentPos.y = boundaryPoints[0].y;
       } else {
-        currentPos.y = activeFloorWorldY;
-        localPos.y = currentPos.y;
+        currentPos.y = fixedFloorY;
         hasCalibratedFloor = true;
       }
 
       // Check minimum physical distance from last point (prevents jitter / accidental taps)
       if (boundaryPoints.length > 0) {
         const lastPt = boundaryPoints[boundaryPoints.length - 1];
-        const distToLast = lastPt.distanceTo(localPos);
+        const distToLast = lastPt.distanceTo(currentPos);
         if (distToLast < 0.12) {
           showARToast("⚠️ Move camera or tap further away (min 12 cm)", 1800);
           if (navigator.vibrate) navigator.vibrate([40, 40, 40]);
@@ -1837,15 +1852,15 @@
         }
       }
 
-      // Queue real surface anchor on next active XRFrame (only uses real XRHitTestResult, never mid-air)
-      if (boundaryPoints.length === 0 && xrSession && !masterWorldAnchor) {
-        pendingSurfaceAnchorTap = true;
-      }
-
-      boundaryPoints.push(localPos);
+      boundaryPoints.push(currentPos);
       const idx = boundaryPoints.length - 1;
 
-      createPermanentWorldPin(localPos, pointLabels[idx]);
+      const pinGroup = createPermanentWorldPin(currentPos, pointLabels[idx]);
+
+      // Queue individual surface anchor request on next active XRFrame for this pin only
+      if (xrSession && xrHitTestSource) {
+        pendingAnchorRequests.push({ index: idx, pinGroup, expectedPos: currentPos.clone() });
+      }
 
       if (navigator.vibrate) navigator.vibrate(45);
       document.getElementById('btnArReset').style.display = 'inline-block';
@@ -1883,7 +1898,7 @@
       }
     }
 
-    // Permanent 3D World Pin Marker (immediately frozen inside anchored worldMeasurementRoot)
+    // Permanent 3D World Pin Marker placed directly in world scene
     function createPermanentWorldPin(pos, label) {
       const pinGroup = new THREE.Group();
       pinGroup.position.copy(pos);
@@ -1927,20 +1942,18 @@
       sprite.scale.set(0.07, 0.07, 0.07);
       pinGroup.add(sprite);
 
-      // Freeze pin transform immediately at its dropped coordinates
       pinGroup.updateMatrix();
       pinGroup.matrixAutoUpdate = false;
 
       pinMeshes.push(pinGroup);
-      (worldMeasurementRoot || scene3D).add(pinGroup);
+      scene3D.add(pinGroup);
       return pinGroup;
     }
 
-    // Render locked perimeter lines inside anchored worldMeasurementRoot
+    // Render locked perimeter lines directly in world scene
     function renderLockedBoundaryLines() {
-      const parentNode = worldMeasurementRoot || scene3D;
       if (lockedPerimeterMesh) {
-        parentNode.remove(lockedPerimeterMesh);
+        scene3D.remove(lockedPerimeterMesh);
         lockedPerimeterMesh.geometry.dispose();
       }
 
@@ -1961,7 +1974,7 @@
       lockedPerimeterMesh.frustumCulled = false;
       lockedPerimeterMesh.updateMatrix();
       lockedPerimeterMesh.matrixAutoUpdate = false;
-      parentNode.add(lockedPerimeterMesh);
+      scene3D.add(lockedPerimeterMesh);
     }
 
     // Complete A->B->C->D Polygon & Launch Snapchat Filter Tray
@@ -1982,7 +1995,7 @@
       measuredWidthCm = Math.max(50, Math.round(wMeters * 100));
       measuredDepthCm = Math.max(40, Math.round(dMeters * 100));
 
-      // Direct Indexed Double-Sided Floor Polygon Geometry (frozen and anchored)
+      // Direct Indexed Double-Sided Floor Polygon Geometry
       const floorGeom = new THREE.BufferGeometry();
       const elevatedY = p0.y + 0.003;
       const vertices = new Float32Array([
@@ -2011,7 +2024,7 @@
       floorPolygonMesh.frustumCulled = false;
       floorPolygonMesh.updateMatrix();
       floorPolygonMesh.matrixAutoUpdate = false;
-      (worldMeasurementRoot || scene3D).add(floorPolygonMesh);
+      scene3D.add(floorPolygonMesh);
 
       document.getElementById('arInstructionText').innerHTML = `✅ Space Locked: <b style="color:#10b981">${measuredWidthCm} × ${measuredDepthCm} cm</b>`;
       document.getElementById('arShutterContainer').style.display = 'none';
@@ -2052,10 +2065,11 @@
         return;
       }
 
-      const activeFloorWorldY = fixedFloorY + (worldMeasurementRoot ? worldMeasurementRoot.position.y : 0);
-      const floorPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -activeFloorWorldY);
+      const floorPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -fixedFloorY);
       const tapHit = new THREE.Vector3();
-      if (raycaster.ray.intersectPlane(floorPlane, tapHit) && tapHit.distanceTo(raycaster.ray.origin) < 4.5) {
+      const hitFound = raycaster.ray.intersectPlane(floorPlane, tapHit);
+      const tapDist = hitFound ? tapHit.distanceTo(raycaster.ray.origin) : 0;
+      if (hitFound && tapDist >= 0.45 && tapDist <= 4.5) {
         smoothedReticlePos.copy(tapHit);
         triggerARPointAction(tapHit);
       } else {
@@ -2200,9 +2214,8 @@
     // Normalizes raw scale, centers geometry, and locks at floor centroid!
     // ====================================================
     function spawn3DFurnitureInBoundary(item) {
-      const parentNode = worldMeasurementRoot || scene3D;
-      if (currentSpawnedModel) {
-        parentNode.remove(currentSpawnedModel);
+      if (currentSpawnedModel && scene3D) {
+        scene3D.remove(currentSpawnedModel);
         currentSpawnedModel = null;
       }
 
@@ -2217,14 +2230,14 @@
       let rotationAngle = Math.atan2(dx, dz);
       if (item.rotated) rotationAngle += Math.PI / 2;
 
-      // Master World-Locked Container inside anchored worldMeasurementRoot
+      // World-locked furniture container directly in scene3D
       const container = new THREE.Group();
       container.position.set(centerX, floorY, centerZ);
       container.rotation.y = rotationAngle;
       container.userData = { id: item.id, name: item.name };
 
       currentSpawnedModel = container;
-      parentNode.add(currentSpawnedModel);
+      scene3D.add(currentSpawnedModel);
 
       // Check if GLB is cached
       if (modelCache[item.model_url]) {
@@ -2317,21 +2330,18 @@
     };
 
     window.resetARMeasurement = function() {
-      const parentNode = worldMeasurementRoot || scene3D;
       boundaryPoints = [];
       isBoundaryComplete = false;
       isFirstReticleFrame = true;
       hasCalibratedFloor = false;
       fixedFloorY = xrSession ? defaultFloorY : 0.0;
-      pendingSurfaceAnchorTap = false;
-      anchorBaseRefPos = null;
+      pendingAnchorRequests = [];
 
-      if (masterWorldAnchor) {
-        try { masterWorldAnchor.delete(); } catch (e) {}
-        masterWorldAnchor = null;
-      }
-      if (worldMeasurementRoot) {
-        worldMeasurementRoot.position.set(0, 0, 0);
+      while (pinAnchors.length > 0) {
+        const entry = pinAnchors.pop();
+        if (entry && entry.anchor && entry.anchor.delete) {
+          try { entry.anchor.delete(); } catch (e) {}
+        }
       }
 
       if (xrSession) {
@@ -2340,16 +2350,16 @@
       }
 
       if (liveRibbonMesh) liveRibbonMesh.visible = false;
-      if (lockedPerimeterMesh && parentNode) { parentNode.remove(lockedPerimeterMesh); lockedPerimeterMesh = null; }
-      if (floorPolygonMesh && parentNode) { parentNode.remove(floorPolygonMesh); floorPolygonMesh = null; }
+      if (lockedPerimeterMesh && scene3D) { scene3D.remove(lockedPerimeterMesh); lockedPerimeterMesh = null; }
+      if (floorPolygonMesh && scene3D) { scene3D.remove(floorPolygonMesh); floorPolygonMesh = null; }
 
-      if (parentNode) {
-        pinMeshes.forEach(p => parentNode.remove(p));
+      if (scene3D) {
+        pinMeshes.forEach(p => scene3D.remove(p));
       }
       pinMeshes = [];
 
-      if (currentSpawnedModel && parentNode) {
-        parentNode.remove(currentSpawnedModel);
+      if (currentSpawnedModel && scene3D) {
+        scene3D.remove(currentSpawnedModel);
         currentSpawnedModel = null;
       }
 
@@ -2377,13 +2387,14 @@
 
     window.closeARMeasureExperience = function() {
       window.removeEventListener('deviceorientation', handleFallbackDeviceOrientation);
-      if (masterWorldAnchor) {
-        try { masterWorldAnchor.delete(); } catch (e) {}
-        masterWorldAnchor = null;
+      while (pinAnchors.length > 0) {
+        const entry = pinAnchors.pop();
+        if (entry && entry.anchor && entry.anchor.delete) {
+          try { entry.anchor.delete(); } catch (e) {}
+        }
       }
+      pendingAnchorRequests = [];
       xrHitTestSource = null;
-      pendingSurfaceAnchorTap = false;
-      anchorBaseRefPos = null;
       if (renderer3D) {
         renderer3D.setAnimationLoop(null);
       }
