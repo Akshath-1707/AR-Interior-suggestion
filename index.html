@@ -1283,9 +1283,12 @@
     const rawTargetPos = new THREE.Vector3(0, -1.25, -1.2);
     const smoothedReticlePos = new THREE.Vector3(0, -1.25, -1.2);
 
-    // Latest XR view matrices for exact tap-to-place raycasting
+    // Latest XR view matrices & anchor state
     let latestXRViewMatrix = null;
     let latestXRProjMatrix = null;
+    let masterWorldAnchor = null;
+    let anchorBaseRefPos = null;
+    let pendingAnchorWorldPos = null;
 
     // Boundary points & visual 3D geometries
     let boundaryPoints = [];
@@ -1304,7 +1307,8 @@
 
     let xrSession = null;
     let xrRefSpace = null;
-    let xrHitTestSource = null;
+    let xrPlaneHitTestSource = null;
+    let xrPointHitTestSource = null;
 
     const gltfLoader = new THREE.GLTFLoader();
     const modelCache = {};
@@ -1396,26 +1400,34 @@
         xrRefSpace = renderer3D.xr.getReferenceSpace();
         xrSessionStartTime = performance.now();
 
-        // Request ONE universal hit-test source (official WebXR standard, works immediately without entityTypes filter)
-        xrHitTestSource = null;
+        // Request BOTH plane and point hit-test sources so floor surface locks accurately & fast
+        xrPlaneHitTestSource = null;
+        xrPointHitTestSource = null;
         try {
           const viewerSpace = await xrSession.requestReferenceSpace('viewer');
-          xrHitTestSource = await xrSession.requestHitTestSource({ space: viewerSpace });
-        } catch (err) {
-          xrHitTestSource = null;
-        }
+          try {
+            xrPlaneHitTestSource = await xrSession.requestHitTestSource({ space: viewerSpace, entityTypes: ['plane'] });
+          } catch (e) {}
+          try {
+            xrPointHitTestSource = await xrSession.requestHitTestSource({ space: viewerSpace, entityTypes: ['point'] });
+          } catch (e) {
+            try {
+              xrPointHitTestSource = await xrSession.requestHitTestSource({ space: viewerSpace });
+            } catch (e2) {}
+          }
+        } catch (err) {}
 
         const modeBadge = document.getElementById('arModeBadge');
         if (modeBadge) {
-          modeBadge.innerText = xrHitTestSource ? '🟡 WebXR Scanning' : '🟡 WebXR (No HitTest)';
-          modeBadge.style.background = 'rgba(245, 158, 11, 0.25)';
-          modeBadge.style.color = '#fde68a';
+          modeBadge.innerText = '🟢 6DoF WebXR';
+          modeBadge.style.background = 'rgba(16, 185, 129, 0.25)';
+          modeBadge.style.color = '#6ee7b7';
         }
 
         renderer3D.setAnimationLoop(renderWebXRPointFrame);
 
         resetARMeasurement();
-        showARToast("🔍 Aim slightly down at floor to lock Point A", 2800);
+        showARToast("🔍 Pan phone gently at floor to lock Point A", 2800);
       } catch (err) {
         console.warn("WebXR request failed, falling back to camera AR:", err);
         startFallbackCameraPointAR();
@@ -1558,6 +1570,38 @@
             latestXRProjMatrix = viewerPose.views[0].projectionMatrix;
           }
 
+          // Create hardware XRAnchor inside the ACTIVE XRFrame callback (required by WebXR spec)
+          if (pendingAnchorWorldPos && !masterWorldAnchor && boundaryPoints.length > 0) {
+            const reqPos = pendingAnchorWorldPos.clone();
+            pendingAnchorWorldPos = null;
+            if (typeof frame.createAnchor === 'function' && typeof XRRigidTransform !== 'undefined') {
+              try {
+                const anchorTransform = new XRRigidTransform({ x: reqPos.x, y: reqPos.y, z: reqPos.z, w: 1 });
+                anchorBaseRefPos = reqPos.clone();
+                frame.createAnchor(anchorTransform, xrRefSpace).then((anchor) => {
+                  if (boundaryPoints.length > 0 && xrSession && !masterWorldAnchor) {
+                    masterWorldAnchor = anchor;
+                  } else if (anchor && anchor.delete) {
+                    try { anchor.delete(); } catch (e) {}
+                  }
+                }).catch(() => {});
+              } catch (e) {}
+            }
+          }
+
+          // Keep worldMeasurementRoot rigidly locked to real floor XRAnchor (compensates SLAM drift)
+          if (masterWorldAnchor && anchorBaseRefPos && worldMeasurementRoot) {
+            const anchorPose = frame.getPose(masterWorldAnchor.anchorSpace, xrRefSpace);
+            if (anchorPose) {
+              const ap = anchorPose.transform.position;
+              worldMeasurementRoot.position.set(
+                ap.x - anchorBaseRefPos.x,
+                ap.y - anchorBaseRefPos.y,
+                ap.z - anchorBaseRefPos.z
+              );
+            }
+          }
+
           const vPos = viewerPose.transform.position;
           const viewerPos = new THREE.Vector3(vPos.x, vPos.y, vPos.z);
 
@@ -1565,20 +1609,38 @@
           const viewerQuat = new THREE.Quaternion(q.x, q.y, q.z, q.w);
           const camDir = new THREE.Vector3(0, 0, -1).applyQuaternion(viewerQuat);
 
-          let hasHitPos = false;
-          // Before Point A is dropped, acquire real floor elevation & target directly from standard WebXR hit-test
-          if (boundaryPoints.length === 0 && xrHitTestSource) {
-            const hits = frame.getHitTestResults(xrHitTestSource);
-            for (let i = 0; i < hits.length; i++) {
-              const pose = hits[i].getPose(xrRefSpace);
-              if (!pose) continue;
-              const hp = pose.transform.position;
-              if (hp.y < viewerPos.y - 0.12 && hp.y > viewerPos.y - 2.8) {
-                fixedFloorY = hasCalibratedFloor ? THREE.MathUtils.lerp(fixedFloorY, hp.y, 0.25) : hp.y;
-                hasCalibratedFloor = true;
-                rawTargetPos.set(hp.x, fixedFloorY, hp.z);
-                hasHitPos = true;
-                break;
+          // Before Point A is dropped, acquire real floor depth from plane (priority) or point hit-test
+          if (boundaryPoints.length === 0) {
+            let calibratedNow = false;
+            if (xrPlaneHitTestSource) {
+              const planeHits = frame.getHitTestResults(xrPlaneHitTestSource);
+              for (let i = 0; i < planeHits.length; i++) {
+                const pose = planeHits[i].getPose(xrRefSpace);
+                if (!pose) continue;
+                const hp = pose.transform.position;
+                const ho = pose.transform.orientation;
+                const hitUp = new THREE.Vector3(0, 1, 0).applyQuaternion(new THREE.Quaternion(ho.x, ho.y, ho.z, ho.w));
+                if (hitUp.y > 0.70 && hp.y < viewerPos.y - 0.30 && hp.y > viewerPos.y - 2.3) {
+                  fixedFloorY = hasCalibratedFloor ? THREE.MathUtils.lerp(fixedFloorY, hp.y, 0.2) : hp.y;
+                  hasCalibratedFloor = true;
+                  calibratedNow = true;
+                  break;
+                }
+              }
+            }
+
+            if (!calibratedNow && xrPointHitTestSource) {
+              const ptHits = frame.getHitTestResults(xrPointHitTestSource);
+              for (let i = 0; i < ptHits.length; i++) {
+                const pose = ptHits[i].getPose(xrRefSpace);
+                if (!pose) continue;
+                const hp = pose.transform.position;
+                if (hp.y < viewerPos.y - 0.35 && hp.y > viewerPos.y - 2.2) {
+                  fixedFloorY = hasCalibratedFloor ? THREE.MathUtils.lerp(fixedFloorY, hp.y, 0.15) : hp.y;
+                  hasCalibratedFloor = true;
+                  calibratedNow = true;
+                  break;
+                }
               }
             }
 
@@ -1586,12 +1648,6 @@
               floorLockPromptShown = true;
               const instr = document.getElementById('arInstructionText');
               if (instr) instr.innerText = "✅ Floor locked — aim & tap Point A";
-              const modeBadge = document.getElementById('arModeBadge');
-              if (modeBadge) {
-                modeBadge.innerText = '🟢 6DoF • Surface Locked';
-                modeBadge.style.background = 'rgba(16, 185, 129, 0.25)';
-                modeBadge.style.color = '#6ee7b7';
-              }
             }
 
             if (reticlePulseRing) {
@@ -1599,21 +1655,21 @@
             }
           }
 
-          // When no hit yet or after Point A freezes fixedFloorY, raycast onto static fixedFloorY
-          if (!hasHitPos) {
-            if (camDir.y < -0.06) {
-              const t = THREE.MathUtils.clamp((fixedFloorY - viewerPos.y) / camDir.y, 0.35, 4.5);
-              rawTargetPos.copy(viewerPos).addScaledVector(camDir, t);
-            } else {
-              const flatDir = new THREE.Vector3(camDir.x, 0, camDir.z);
-              if (flatDir.lengthSq() > 0.0001) flatDir.normalize();
-              else flatDir.set(0, 0, -1);
-              rawTargetPos.set(
-                viewerPos.x + flatDir.x * 2.0,
-                fixedFloorY,
-                viewerPos.z + flatDir.z * 2.0
-              );
-            }
+          const activeFloorWorldY = fixedFloorY + (worldMeasurementRoot ? worldMeasurementRoot.position.y : 0);
+
+          // Smooth 6DoF raycast onto active floor plane
+          if (camDir.y < -0.06) {
+            const t = THREE.MathUtils.clamp((activeFloorWorldY - viewerPos.y) / camDir.y, 0.35, 4.5);
+            rawTargetPos.copy(viewerPos).addScaledVector(camDir, t);
+          } else {
+            const flatDir = new THREE.Vector3(camDir.x, 0, camDir.z);
+            if (flatDir.lengthSq() > 0.0001) flatDir.normalize();
+            else flatDir.set(0, 0, -1);
+            rawTargetPos.set(
+              viewerPos.x + flatDir.x * 2.0,
+              activeFloorWorldY,
+              viewerPos.z + flatDir.z * 2.0
+            );
           }
 
           if (!isBoundaryComplete) {
@@ -1621,11 +1677,11 @@
             if (isFirstReticleFrame) {
               smoothedReticlePos.copy(rawTargetPos);
               isFirstReticleFrame = false;
-            } else if (distToTarget > 0.045) {
-              smoothedReticlePos.lerp(rawTargetPos, 0.15);
+            } else if (distToTarget > 0.04) {
+              smoothedReticlePos.lerp(rawTargetPos, 0.14);
             }
 
-            smoothedReticlePos.y = fixedFloorY;
+            smoothedReticlePos.y = activeFloorWorldY;
             reticle3D.position.copy(smoothedReticlePos);
             reticle3D.visible = true;
           } else {
@@ -1634,7 +1690,12 @@
 
           if (boundaryPoints.length > 0 && boundaryPoints.length < 4 && !isBoundaryComplete) {
             const lastLockedPt = boundaryPoints[boundaryPoints.length - 1];
-            updateLiveStretchingRibbon(lastLockedPt, smoothedReticlePos);
+            const localReticle = smoothedReticlePos.clone();
+            if (worldMeasurementRoot) {
+              worldMeasurementRoot.updateMatrixWorld();
+              worldMeasurementRoot.worldToLocal(localReticle);
+            }
+            updateLiveStretchingRibbon(lastLockedPt, localReticle);
           } else {
             if (liveRibbonMesh) liveRibbonMesh.visible = false;
           }
@@ -1682,7 +1743,12 @@
       }
 
       if (boundaryPoints.length > 0 && boundaryPoints.length < 4 && !isBoundaryComplete) {
-        updateLiveStretchingRibbon(boundaryPoints[boundaryPoints.length - 1], smoothedReticlePos);
+        const localReticle = smoothedReticlePos.clone();
+        if (worldMeasurementRoot) {
+          worldMeasurementRoot.updateMatrixWorld();
+          worldMeasurementRoot.worldToLocal(localReticle);
+        }
+        updateLiveStretchingRibbon(boundaryPoints[boundaryPoints.length - 1], localReticle);
       } else {
         if (liveRibbonMesh) liveRibbonMesh.visible = false;
       }
@@ -1748,27 +1814,36 @@
       if (now - lastActionTime < 300) return; // Debounce rapid multi-triggers
       lastActionTime = now;
 
-      // Require real ARCore surface calibration before Point A if hit-test is active (up to 2.5s)
-      if (boundaryPoints.length === 0 && xrSession && xrHitTestSource && !hasCalibratedFloor && (now - xrSessionStartTime < 2500)) {
-        showARToast("🔍 Aim slightly down at floor to lock surface", 1800);
+      // Require real ARCore surface calibration before Point A for the first 3 seconds (like Apple Measure)
+      if (boundaryPoints.length === 0 && xrSession && !hasCalibratedFloor && (now - xrSessionStartTime < 3000)) {
+        showARToast("🔍 Pan phone slowly over floor for 1 sec to lock surface", 2000);
         if (navigator.vibrate) navigator.vibrate(25);
         return;
       }
 
+      const activeFloorWorldY = fixedFloorY + (worldMeasurementRoot ? worldMeasurementRoot.position.y : 0);
       const currentPos = customPos ? customPos.clone() : smoothedReticlePos.clone();
+
+      // Convert world position into anchored root coordinate frame
+      let localPos = currentPos.clone();
+      if (worldMeasurementRoot) {
+        worldMeasurementRoot.updateMatrixWorld();
+        worldMeasurementRoot.worldToLocal(localPos);
+      }
 
       // Freeze floor elevation immediately at the moment Point A is obtained
       if (boundaryPoints.length > 0) {
-        currentPos.y = boundaryPoints[0].y;
+        localPos.y = boundaryPoints[0].y;
       } else {
-        currentPos.y = fixedFloorY;
+        currentPos.y = activeFloorWorldY;
+        localPos.y = currentPos.y;
         hasCalibratedFloor = true;
       }
 
       // Check minimum physical distance from last point (prevents jitter / accidental taps)
       if (boundaryPoints.length > 0) {
         const lastPt = boundaryPoints[boundaryPoints.length - 1];
-        const distToLast = lastPt.distanceTo(currentPos);
+        const distToLast = lastPt.distanceTo(localPos);
         if (distToLast < 0.12) {
           showARToast("⚠️ Move camera or tap further away (min 12 cm)", 1800);
           if (navigator.vibrate) navigator.vibrate([40, 40, 40]);
@@ -1776,10 +1851,15 @@
         }
       }
 
-      boundaryPoints.push(currentPos);
+      // Queue native WebXR anchor creation for the next active XRFrame callback
+      if (boundaryPoints.length === 0 && xrSession && !masterWorldAnchor) {
+        pendingAnchorWorldPos = currentPos.clone();
+      }
+
+      boundaryPoints.push(localPos);
       const idx = boundaryPoints.length - 1;
 
-      createPermanentWorldPin(currentPos, pointLabels[idx]);
+      createPermanentWorldPin(localPos, pointLabels[idx]);
 
       if (navigator.vibrate) navigator.vibrate(45);
       document.getElementById('btnArReset').style.display = 'inline-block';
@@ -2258,15 +2338,15 @@
       hasCalibratedFloor = false;
       floorLockPromptShown = false;
       fixedFloorY = xrSession ? -1.25 : 0.0;
+      pendingAnchorWorldPos = null;
+      anchorBaseRefPos = null;
 
-      if (reticlePulseRing) {
-        reticlePulseRing.material.color.setHex(xrSession ? 0xfbbf24 : 0x10b981);
+      if (masterWorldAnchor) {
+        try { masterWorldAnchor.delete(); } catch (e) {}
+        masterWorldAnchor = null;
       }
-      const modeBadge = document.getElementById('arModeBadge');
-      if (xrSession && modeBadge) {
-        modeBadge.innerText = xrHitTestSource ? '🟡 WebXR Scanning' : '🟡 WebXR (No HitTest)';
-        modeBadge.style.background = 'rgba(245, 158, 11, 0.25)';
-        modeBadge.style.color = '#fde68a';
+      if (worldMeasurementRoot) {
+        worldMeasurementRoot.position.set(0, 0, 0);
       }
 
       if (liveRibbonMesh) liveRibbonMesh.visible = false;
@@ -2294,7 +2374,7 @@
       document.getElementById('snapFilterCarousel').style.display = 'none';
       document.getElementById('arLiveDim').style.display = 'none';
       document.getElementById('btnArReset').style.display = 'none';
-      document.getElementById('arInstructionText').innerText = xrSession ? "Aim slightly down at floor to lock Point A" : "Aim at floor & tap shutter for Point A";
+      document.getElementById('arInstructionText').innerText = xrSession ? "Pan phone at floor to lock Point A" : "Aim at floor & tap shutter for Point A";
     };
 
     window.addEventListener('resize', () => {
@@ -2307,7 +2387,14 @@
 
     window.closeARMeasureExperience = function() {
       window.removeEventListener('deviceorientation', handleFallbackDeviceOrientation);
-      xrHitTestSource = null;
+      if (masterWorldAnchor) {
+        try { masterWorldAnchor.delete(); } catch (e) {}
+        masterWorldAnchor = null;
+      }
+      xrPlaneHitTestSource = null;
+      xrPointHitTestSource = null;
+      pendingAnchorWorldPos = null;
+      anchorBaseRefPos = null;
       floorLockPromptShown = false;
       if (renderer3D) {
         renderer3D.setAnimationLoop(null);
